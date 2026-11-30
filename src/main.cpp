@@ -8,6 +8,10 @@
 #include <cstdio>
 #include <cstdarg>
 #include <cstdint>
+#include <cstring>
+#include <algorithm>
+#include <chrono>
+#include <unordered_map>
 #include <string>
 #include <vector>
 
@@ -183,6 +187,347 @@ static std::atomic<bool> g_clickThreadStop{ false };
 static CRITICAL_SECTION g_clickCs;             // 保护 g_clickSharedView 读写
 static bool g_clickCsInited = false;
 
+// ============================================================================
+// 百鬼夜行实体扫描子系统（进程内 F 通道差分）。
+// DLL 已注入游戏进程，直接读本进程可写内存做逐秒差分：float32 对 (x,y)
+// 且 x 持续递减 = 从右向左行走的实体（式神/道具）。结果写入命名共享内存
+// OnmyojiDx11EntityShared_{pid}，脚本进程 (qtTest) 映射读取实时实体表。
+// 相比外部 NtReadVirtualMemory 方案：无跨进程调用开销（每轮 ~0.2s vs 4~16s），
+// 无部分拷贝问题（VirtualQuery 校验过的已提交页直读不缺页），快照一致性更好。
+// 算法与外部验证版 (ntdll-usermode-ram-read-write/GhostWalk) 对齐：
+//   区域过滤/上限、float32 对判据、轨迹匹配半径、噪声簇丢弃均一致。
+// 已知限制：heroId 为 ±512B 邻近 u32 ∈ [200,700] 的参考值（0x100 常量污染），
+// 精确归属需后续 Python API / 包缓冲路径绑定。
+// ============================================================================
+static const uint32_t kEntityMagic    = 0x314E5445; // 'ENT1'
+static const uint32_t kEntityVersion  = 1;
+static const uint32_t kEntityCapacity = 128;        // 实体槽位上限
+
+static HANDLE g_entityThread = nullptr;
+static std::atomic<bool> g_entityThreadStop{ false };
+static HANDLE g_entitySharedMapping = nullptr;
+static void*  g_entitySharedView = nullptr;
+
+static const std::wstring& EntitySharedName() {
+    static const std::wstring name = MakePidScopedName(L"OnmyojiDx11EntityShared");
+    return name;
+}
+
+#pragma pack(push, 4)
+struct Dx11EntitySample {
+    uint64_t addr;        // 最近观测的 x float32 地址（调试/后续精确归属用）
+    float    x;           // 游戏坐标 x（追踪值）
+    float    y;           // 邻居 +4 的 float（y，噪声较多仅供参考）
+    float    vx;          // 速度（单位/秒，负值=向左）
+    uint32_t heroId;      // ±512B 邻近 u32 ∈ [200,700] 最近匹配（0=无，参考值）
+    uint32_t obs;         // 轨迹观测帧数
+    char     name[32];    // UTF-8 名称（预留，当前版本为空串）
+};
+struct Dx11EntityShared {
+    uint32_t magic;        // kEntityMagic
+    uint32_t version;      // kEntityVersion
+    uint32_t sequence;     // 每轮成功扫描自增
+    uint32_t status;       // 0 = 有有效数据
+    uint32_t entityCount;  // 本帧有效实体数
+    uint32_t trackTotal;   // 累计轨迹数
+    uint32_t scanMs;       // 本轮扫描耗时（毫秒）
+    uint32_t reserved;
+    Dx11EntitySample entities[kEntityCapacity];
+};
+#pragma pack(pop)
+
+static void Log(const wchar_t* fmt, ...);   // 前置声明（正式定义在文件后段）
+
+static bool EnsureEntityShared() {
+    if (g_entitySharedView) return true;
+
+    const size_t total = sizeof(Dx11EntityShared);
+    g_entitySharedMapping = CreateFileMappingW(
+        INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+        0, (DWORD)total, EntitySharedName().c_str());
+    if (!g_entitySharedMapping) {
+        Log(L"实体扫描 CreateFileMapping 失败: %lu", GetLastError());
+        return false;
+    }
+    g_entitySharedView = MapViewOfFile(g_entitySharedMapping,
+        FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, total);
+    if (!g_entitySharedView) {
+        Log(L"实体扫描 MapViewOfFile 失败: %lu", GetLastError());
+        CloseHandle(g_entitySharedMapping);
+        g_entitySharedMapping = nullptr;
+        return false;
+    }
+
+    auto* hdr = (Dx11EntityShared*)g_entitySharedView;
+    hdr->magic = kEntityMagic;
+    hdr->version = kEntityVersion;
+    hdr->sequence = 0;
+    hdr->status = 1;
+    hdr->entityCount = 0;
+    Log(L"实体扫描共享内存已创建: %ls (%llu 字节)",
+        EntitySharedName().c_str(), (unsigned long long)total);
+    return true;
+}
+
+// ==== 扫描参数（与外部验证版 ntdll-usermode-ram-read-write/GhostWalk 对齐）====
+namespace entityscan {
+    constexpr size_t kMinRegionBytes   = 16ull * 1024;
+    constexpr size_t kMaxRegionBytes   = 256ull * 1024 * 1024;
+    constexpr float  kNowMin           = -2000.0f;
+    constexpr float  kNowMax           = 20000.0f;
+    constexpr double kDeltaMin         = -300.0;
+    constexpr double kDeltaMax         = -0.02;   // x 递减 = 右->左
+    constexpr double kClusterGap       = 3.0;     // x 相邻行归簇间距
+    constexpr size_t kClusterRowCap    = 60;      // 簇行数上限（超大簇=UI/动画噪声带）
+    constexpr double kMatchRadius      = 30.0;
+    constexpr double kTrackTimeout     = 12.0;    // 缺席超时（秒）
+    constexpr int    kRegionRefreshEvery = 10;    // 每 N 轮刷新区域列表
+    constexpr uint32_t kTrackHardCap   = 512;     // 轨迹数硬上限（防爆炸）
+
+    struct Track {
+        double   firstX = 0, lastX = 0, lastY = 0, vx = 0;
+        uint64_t addr = 0;      // 最近观测的 x 地址
+        uint32_t heroId = 0;    // ±512B 邻近 u32 最近匹配（0=无）
+        uint32_t obs = 0;
+        double   missedTime = 0;
+        double   yMin = 1e30, yMax = -1e30;
+    };
+
+    struct Mover { uint64_t addr; float x, y; };
+
+    // SEH 保护的进程内区域拷贝（MinGW GCC 不支持 __try/__except，改用
+    // NtReadVirtualMemory 读自身进程：内核态拷贝自带页校验、跨保留页
+    // 返回 STATUS_PARTIAL_COPY + 已读字节数，永不缺页崩溃，语义与外部
+    // 读取的 ReadPartial 完全一致（含部分读取容错）。
+    // 性能：8MB 分块下 syscall 开销可忽略，吞吐 ~1-2 GB/s。
+    static size_t CopySEH(void* dst, const void* src, size_t size) {
+        using NtReadVirtualMemory_t = LONG (NTAPI*)(
+            HANDLE, PVOID, PVOID, SIZE_T, PSIZE_T);
+        static NtReadVirtualMemory_t readMem = nullptr;
+        if (!readMem) {
+            HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+            if (!ntdll) return 0;
+            readMem = reinterpret_cast<NtReadVirtualMemory_t>(
+                GetProcAddress(ntdll, "NtReadVirtualMemory"));
+            if (!readMem) return 0;
+        }
+        SIZE_T got = 0;
+        readMem(GetCurrentProcess(), const_cast<PVOID>(src), dst,
+            static_cast<SIZE_T>(size), &got);
+        return static_cast<size_t>(got);
+    }
+} // namespace entityscan
+
+static DWORD WINAPI EntityScanWorkerThread(LPVOID) {
+    using namespace entityscan;
+    if (!EnsureEntityShared()) return 1;
+
+    std::unordered_map<uintptr_t, std::vector<uint8_t>> prev;
+    std::vector<std::pair<uintptr_t, size_t>> regions;
+    std::vector<Track> tracks;
+    uint32_t seq = 0;
+    int passCount = 0;
+
+    auto refreshRegions = [&]() {
+        regions.clear();
+        MEMORY_BASIC_INFORMATION mbi {};
+        LPCVOID addr = nullptr;
+        while (VirtualQuery(addr, &mbi, sizeof(mbi)) == sizeof(mbi)) {
+            const auto base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+            const auto size = static_cast<size_t>(mbi.RegionSize);
+            if (mbi.State == MEM_COMMIT
+                && (mbi.Type == MEM_PRIVATE || mbi.Type == MEM_MAPPED)
+                && (mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY
+                    | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
+                && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))
+                && size >= kMinRegionBytes && size <= kMaxRegionBytes) {
+                regions.push_back({ base, size });
+            }
+            const auto next = base + size;
+            if (next <= reinterpret_cast<uintptr_t>(addr)) break;
+            addr = reinterpret_cast<LPCVOID>(next);
+        }
+    };
+    refreshRegions();
+
+    auto lastTick = std::chrono::steady_clock::now();
+
+    while (!g_entityThreadStop.load()) {
+        Sleep(1000);
+        if (g_entityThreadStop.load()) break;
+
+        const auto t0 = std::chrono::steady_clock::now();
+        const double dt = std::chrono::duration<double>(t0 - lastTick).count();
+        lastTick = t0;
+        if (dt <= 0.05) continue;
+
+        ++passCount;
+        if (passCount % kRegionRefreshEvery == 0) refreshRegions();
+
+        // 1) 区域快照 + 差分 -> mover 行
+        std::vector<Mover> movers;
+        std::vector<std::pair<uintptr_t, std::vector<uint8_t>>> stale;
+        for (const auto& [base, size] : regions) {
+            auto it = prev.find(base);
+            const bool havePrev = it != prev.end() && it->second.size() == size;
+
+            std::vector<uint8_t> cur(size);
+            const size_t got = CopySEH(cur.data(), reinterpret_cast<const void*>(base), size);
+            if (got < size) {
+                // 区域被释放/截断：丢弃旧快照，本轮不差分，下轮重建
+                if (it != prev.end()) prev.erase(it);
+                continue;
+            }
+            if (!havePrev) { prev[base] = std::move(cur); continue; }
+
+            const uint8_t* oldData = it->second.data();
+            const uint8_t* curData = cur.data();
+            bool changed = memcmp(oldData, curData, size) != 0;
+            if (!changed) continue;
+
+            for (size_t off = 0; off + 8 <= size; off += 4) {
+                float now, before, neighbor;
+                memcpy(&now, curData + off, 4);
+                memcpy(&before, oldData + off, 4);
+                memcpy(&neighbor, curData + off + 4, 4);
+                if (!std::isfinite(now) || !std::isfinite(before)) continue;
+                if (now < kNowMin || now > kNowMax) continue;
+                if (now == 0.0f && before == 0.0f) continue;
+                if (!std::isfinite(neighbor) || neighbor == 0.0f
+                    || neighbor < kNowMin || neighbor > kNowMax) continue;
+                const double delta = static_cast<double>(now) - static_cast<double>(before);
+                if (delta <= kDeltaMax || delta >= kDeltaMin) continue;
+                movers.push_back({ base + off, now, neighbor });
+            }
+
+            // it 可能因 unordered_map 迭代失效风险先取出再赋值
+            stale.push_back({ base, std::move(cur) });
+        }
+        for (auto& [b, d] : stale) prev[b] = std::move(d);
+        stale.clear();
+
+        // 2) 噪声簇过滤：x 相邻(≤3.0)聚簇，超大簇(>60 行)整组丢弃
+        std::sort(movers.begin(), movers.end(),
+            [](const Mover& a, const Mover& b) { return a.x < b.x; });
+        {
+            std::vector<Mover> kept;
+            size_t i = 0;
+            while (i < movers.size()) {
+                size_t j = i;
+                while (j + 1 < movers.size()
+                    && movers[j + 1].x - movers[j].x <= kClusterGap) ++j;
+                if (j - i + 1 <= kClusterRowCap)
+                    kept.insert(kept.end(), movers.begin() + i, movers.begin() + j + 1);
+                i = j + 1;
+            }
+            movers = std::move(kept);
+        }
+
+        // 3) 轨迹匹配（预测 x + 半径，取最近）
+        for (auto& tr : tracks) tr.missedTime += dt;
+        std::vector<char> trackHit(tracks.size(), 0);
+        for (const auto& m : movers) {
+            long best = -1;
+            double bestD = 1e30;
+            for (size_t ti = 0; ti < tracks.size(); ++ti) {
+                if (trackHit[ti]) continue;
+                const auto& tr = tracks[ti];
+                const double pred = tr.lastX + tr.vx * dt;
+                const double d = fabs(m.x - pred);
+                const double radius = kMatchRadius + fabs(tr.vx) * dt;
+                if (d < radius && d < bestD) { bestD = d; best = static_cast<long>(ti); }
+            }
+            if (best < 0) continue;
+
+            auto& tr = tracks[static_cast<size_t>(best)];
+            const double instantVx = (static_cast<double>(m.x) - tr.lastX) / dt;
+            if (tr.obs == 0) tr.vx = instantVx;
+            else tr.vx = tr.vx * 0.5 + instantVx * 0.5;
+            tr.lastX = m.x;
+            tr.lastY = m.y;
+            tr.addr = m.addr;
+            tr.yMin = std::min(tr.yMin, static_cast<double>(m.y));
+            tr.yMax = std::max(tr.yMax, static_cast<double>(m.y));
+            tr.missedTime = 0;
+            ++tr.obs;
+            trackHit[best] = 1;
+
+            // 归属：±512B 邻近 u32 ∈ [200,700] 距 x 地址最近者（参考值）
+            uint8_t buf[1024];
+            if (m.addr > 512) {
+                const size_t got = CopySEH(buf,
+                    reinterpret_cast<const void*>(m.addr - 512), 1024);
+                if (got == 1024) {
+                    uint32_t bestId = 0;
+                    double bestIdD = 1e30;
+                    for (size_t o = 0; o + 4 <= 1024; o += 4) {
+                        uint32_t v;
+                        memcpy(&v, buf + o, 4);
+                        if (v < 200 || v > 700) continue;
+                        const double d = fabs(static_cast<double>(o) - 508.0);
+                        if (d < bestIdD) { bestIdD = d; bestId = v; }
+                    }
+                    if (bestId) tr.heroId = bestId;
+                }
+            }
+        }
+
+        // 4) 新轨迹（未匹配 mover，且不与任何已知轨迹当前位置过近）
+        for (const auto& m : movers) {
+            bool hasNear = false;
+            for (const auto& tr : tracks) {
+                if (fabs(m.x - tr.lastX) < 8.0) { hasNear = true; break; }
+            }
+            if (hasNear) continue;
+            Track tr;
+            tr.firstX = tr.lastX = m.x;
+            tr.lastY = m.y;
+            tr.addr = m.addr;
+            tr.vx = -1.0f;
+            tr.obs = 1;
+            tracks.push_back(std::move(tr));
+        }
+
+        // 5) 超时清理 + 硬上限
+        tracks.erase(std::remove_if(tracks.begin(), tracks.end(),
+            [](const Track& tr) { return tr.missedTime > kTrackTimeout; }),
+            tracks.end());
+        if (tracks.size() > kTrackHardCap) {
+            tracks.erase(std::remove_if(tracks.begin(), tracks.end(),
+                [](const Track& tr) { return tr.obs <= 1; }), tracks.end());
+        }
+
+        // 6) 写共享内存（先本地组帧，单次 memcpy 入映射视图）
+        Dx11EntityShared frame { };
+        frame.magic = kEntityMagic;
+        frame.version = kEntityVersion;
+        frame.status = 0;
+        uint32_t n = 0;
+        for (const auto& tr : tracks) {
+            if (n >= kEntityCapacity) break;
+            auto& e = frame.entities[n];
+            e.addr = tr.addr;
+            e.x = static_cast<float>(tr.lastX);
+            e.y = static_cast<float>(tr.lastY);
+            e.vx = static_cast<float>(tr.vx);
+            e.heroId = tr.heroId;
+            e.obs = tr.obs;
+            memset(e.name, 0, sizeof(e.name));
+            ++n;
+        }
+        frame.entityCount = n;
+        frame.trackTotal = static_cast<uint32_t>(tracks.size());
+        frame.scanMs = static_cast<uint32_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count());
+        frame.sequence = ++seq;
+        if (g_entitySharedView) {
+            memcpy(g_entitySharedView, &frame, sizeof(frame));
+        }
+    }
+    return 0;
+}
+
 
 // 线程安全的日志系统初始化
 static void InitLogSystem() {
@@ -337,6 +682,19 @@ extern "C" __declspec(dllexport) DWORD StopHookAndCleanup() {
         CloseHandle(g_clickThread);
         g_clickThread = nullptr;
         Log(L"点击工作线程已结束");
+    }
+
+    // === 实体扫描清理 ===
+    // 扫描线程每秒自醒（Sleep 1000ms），置标志后最多等一个周期。
+    g_entityThreadStop.store(true);
+    if (g_entityThread) {
+        if (WaitForSingleObject(g_entityThread, 3000) != WAIT_OBJECT_0) {
+            Log(L"实体扫描线程未在超时内退出，放弃清理以避免崩溃");
+            return 0;
+        }
+        CloseHandle(g_entityThread);
+        g_entityThread = nullptr;
+        Log(L"实体扫描线程已结束");
     }
 
     // === 排空在途的导出 API 调用（CaptureFrame/InjectClick 等远程线程）===
@@ -1356,6 +1714,17 @@ BOOL WINAPI DllMain(HMODULE hModule, DWORD reason, LPVOID) {
             g_clickThread = CreateThread(nullptr, 0, ClickWorkerThread, nullptr, 0, nullptr);
         }
 
+        // === 初始化百鬼夜行实体扫描子系统 ===
+        g_entityThreadStop.store(false);
+        if (!EnsureEntityShared()) {
+            Log(L"实体扫描共享内存创建失败（扫描线程内会重试）");
+        }
+        if (!g_entityThread) {
+            g_entityThread = CreateThread(nullptr, 0, EntityScanWorkerThread,
+                nullptr, 0, nullptr);
+            if (g_entityThread) Log(L"实体扫描线程已启动");
+        }
+
         // 保存真实句柄：StopHookAndCleanup 需等待本线程退出，避免
         // HookPresent 安装钩子与停止清理并发操作 MinHook 内部状态。
         if (!g_hookThread) {
@@ -1367,6 +1736,8 @@ BOOL WINAPI DllMain(HMODULE hModule, DWORD reason, LPVOID) {
             Log(L"在 DLL 分离时紧急清理");
             MH_DisableHook(MH_ALL_HOOKS);
         }
+        // 实体扫描线程置停（DETACH 时无法等待，靠标志尽快退出）
+        g_entityThreadStop.store(true);
         Log(L"DLL 分离成功");
     }
     return TRUE;
