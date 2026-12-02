@@ -226,11 +226,15 @@ struct Dx11EntitySample {
 struct Dx11EntityShared {
     uint32_t magic;        // kEntityMagic
     uint32_t version;      // kEntityVersion
-    uint32_t sequence;     // 每轮成功扫描自增
+    uint32_t sequence;     // 每轮刷新自增
     uint32_t status;       // 0 = 有有效数据
     uint32_t entityCount;  // 本帧有效实体数
-    uint32_t trackTotal;   // 累计轨迹数
-    uint32_t scanMs;       // 本轮扫描耗时（毫秒）
+    uint32_t trackTotal;   // 名单总数（FairGhostList 长度）
+    uint32_t beanNum;      // 豆子数
+    uint32_t chooseIndex;  // 押注选择（0 基）
+    uint32_t optionCount;  // 3 选 1 候选数
+    uint32_t optionIds[4]; // 候选 id
+    uint32_t scanMs;       // 保留（旧字段位）
     uint32_t reserved;
     Dx11EntitySample entities[kEntityCapacity];
 };
@@ -291,9 +295,11 @@ namespace entityscan {
         uint32_t obs = 0;
         double   missedTime = 0;
         double   yMin = 1e30, yMax = -1e30;
+        // 参与匹配的 |Δx| 极值：真实实体每帧位移几乎恒定，噪声抖动大
+        double   dMin = 1e30, dMax = 0.0;
     };
 
-    struct Mover { uint64_t addr; float x, y; };
+    struct Mover { uint64_t addr; float x, y; double delta; };  // delta 仅用于诊断日志
 
     // SEH 保护的进程内区域拷贝（MinGW GCC 不支持 __try/__except，改用
     // NtReadVirtualMemory 读自身进程：内核态拷贝自带页校验、跨保留页
@@ -318,211 +324,603 @@ namespace entityscan {
     }
 } // namespace entityscan
 
-static DWORD WINAPI EntityScanWorkerThread(LPVOID) {
-    using namespace entityscan;
-    if (!EnsureEntityShared()) return 1;
 
-    std::unordered_map<uintptr_t, std::vector<uint8_t>> prev;
-    std::vector<std::pair<uintptr_t, size_t>> regions;
-    std::vector<Track> tracks;
+// ============================================================================
+// Python 对象探针（一次性）。
+// 目的：确认 walk_pos_list 这类 Python 结构是否可读，从而绕开
+// 「按地址对 float 做前后差分」的路线——CPython 2.7 的 float 是不可变对象，
+// 每次赋值都新分配 PyFloatObject，地址必然翻腾，差分法注定无效。
+// 做法：内存里搜 ASCII "walk_pos_list"（PyStringObject 的 ob_sval 内联存储），
+// 反推对象头，再全盘搜指向该对象的指针（dict 的 key 槽），读相邻的 value
+// 指针，最后按 PyListObject 布局 dump 前几个元素。
+// 全部读取走 CopySEH，非法地址只是返回失败，不会崩。
+// ============================================================================
+namespace pyprobe {
+
+static bool ReadSelf(uint64_t addr, void* dst, size_t size) {
+    return entityscan::CopySEH(dst, reinterpret_cast<const void*>(addr), size) == size;
+}
+
+static uint64_t ReadU64(uint64_t addr, bool* ok = nullptr) {
+    uint64_t v = 0;
+    const bool r = ReadSelf(addr, &v, sizeof(v));
+    if (ok) *ok = r;
+    return v;
+}
+
+static double ReadF64(uint64_t addr) {
+    double v = 0;
+    ReadSelf(addr, &v, sizeof(v));
+    return v;
+}
+
+// 自建区域表：探针不受扫描器的 16KB 下限约束，Python 的小 arena 也要覆盖
+struct Reg { uint64_t base = 0; uint64_t size = 0; };
+
+static std::vector<Reg> ListRegions() {
+    std::vector<Reg> regs;
+    MEMORY_BASIC_INFORMATION mbi {};
+    LPCVOID addr = nullptr;
+    while (VirtualQuery(addr, &mbi, sizeof(mbi)) == sizeof(mbi)) {
+        const auto base = reinterpret_cast<uint64_t>(mbi.BaseAddress);
+        const auto size = static_cast<uint64_t>(mbi.RegionSize);
+        if (mbi.State == MEM_COMMIT
+            && (mbi.Type == MEM_PRIVATE || mbi.Type == MEM_MAPPED)
+            && (mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY
+                | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
+            && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))
+            && size >= 4096 && size <= (256ull << 20)) {
+            regs.push_back({ base, size });
+        }
+        const auto next = base + size;
+        if (next <= reinterpret_cast<uint64_t>(addr)) break;
+        addr = reinterpret_cast<const void*>(next);
+    }
+    return regs;
+}
+
+// 读 PyStringObject 的字节内容；不是合法 str 返回 false
+static bool ReadPyString(uint64_t obj, std::string& out) {
+    if (obj < 0x10000) return false;
+    bool ok = false;
+    const uint64_t refcnt = ReadU64(obj, &ok);
+    if (!ok || refcnt == 0 || refcnt > 1000000ull) return false;
+    const uint64_t type = ReadU64(obj + 8);
+    if (type < 0x10000) return false;
+    const uint64_t size = ReadU64(obj + 16);
+    if (size == 0 || size > 63) return false;
+    char buf[64] = { 0 };
+    if (!ReadSelf(obj + 32, buf, static_cast<size_t>(size) + 1)) return false;
+    if (buf[size] != 0) return false;
+    for (uint64_t i = 0; i < size; ++i) {
+        const unsigned char c = static_cast<unsigned char>(buf[i]);
+        if (!(isalnum(c) || c == '_' || c == '.' || c == '-')) return false;
+    }
+    out.assign(buf, static_cast<size_t>(size));
+    return true;
+}
+
+struct Candidate { std::string key; uint64_t dictAddr = 0; uint64_t value = 0; };
+
+// 校验并检查一个疑似 dict 对象
+static void CheckDictObject(uint64_t obj, uint64_t table, uint64_t mask,
+                            uint64_t used, std::vector<Candidate>& out,
+                            std::vector<std::string>& seen) {
+    (void)used;
+    const uint64_t entries = mask + 1;
+    if (entries == 0 || entries > 4096) return;
+    std::vector<uint8_t> raw(static_cast<size_t>(entries) * 16);
+    if (!ReadSelf(table, raw.data(), raw.size())) return;
+
+    static const char* const kKeys[] = {
+        "walk_pos_list", "rewardHeroList", "lsw", "gameid", "walk_list", "heroList"
+    };
+
+    for (uint64_t i = 0; i < entries; ++i) {
+        uint64_t key = 0, value = 0;
+        memcpy(&key, raw.data() + i * 16, 8);
+        memcpy(&value, raw.data() + i * 16 + 8, 8);
+        if (key < 0x10000 || value < 0x10000) continue;
+        std::string name;
+        if (!ReadPyString(key, name)) continue;
+        // 记录见过的 key 名（去重、限 48 条），未命中目标时用于换锚点
+        if (name.size() <= 32 && seen.size() < 48) {
+            bool dup = false;
+            for (const auto& e : seen) if (e == name) { dup = true; break; }
+            if (!dup) seen.push_back(name);
+        }
+        for (const char* want : kKeys) {
+            if (name == want) {
+                out.push_back({ name, obj, value });
+                break;
+            }
+        }
+    }
+}
+
+// 诊断：把候选的头部与前几个 entry 原样打出来，用于确认对象布局
+static int g_dumpedCandidates = 0;
+
+static void DumpCandidate(uint64_t obj, uint64_t table, uint64_t mask, uint64_t used) {
+    uint64_t ref = ReadU64(obj), type = ReadU64(obj + 8);
+    uint64_t fill = ReadU64(obj + 16), usedV = ReadU64(obj + 24);
+    uint64_t maskV = ReadU64(obj + 32), tableV = ReadU64(obj + 40);
+    Log(L"  候选 0x%llx ref=%llu type=0x%llx fill=%llu used=%llu mask=%llu table=0x%llx",
+        (unsigned long long)obj, (unsigned long long)ref, (unsigned long long)type,
+        (unsigned long long)fill, (unsigned long long)usedV,
+        (unsigned long long)maskV, (unsigned long long)tableV);
+
+    const uint64_t entries = (mask > 64 ? 64 : mask + 1);
+    for (uint64_t i = 0; i < entries; ++i) {
+        const uint64_t key = ReadU64(table + i * 16);
+        const uint64_t val = ReadU64(table + i * 16 + 8);
+        if (key < 0x10000) continue;
+        const uint64_t kref = ReadU64(key), ktype = ReadU64(key + 8);
+        const uint64_t ksize = ReadU64(key + 16), khash = ReadU64(key + 24);
+        char sval[24] = { 0 };
+        ReadSelf(key + 32, sval, 16);
+        Log(L"    entry[%llu] key=0x%llx val=0x%llx | kref=%llu ktype=0x%llx ksize=%lld hash=0x%llx sval=%hs",
+            (unsigned long long)i, (unsigned long long)key, (unsigned long long)val,
+            (unsigned long long)kref, (unsigned long long)ktype, (long long)ksize,
+            (unsigned long long)khash, sval);
+        break;
+    }
+}
+
+// ============================================================================
+// 直接借用游戏自己的 CPython：onmyoji.exe 导出了完整 C API
+// （PyGILState_Ensure / PyRun_SimpleString / PyDict_Type…）。
+// 在进程内跑一小段脚本，让解释器自己去 gc 里找 walk_pos_list，
+// 完全不依赖内存布局、对象地址或加密。
+// ============================================================================
+static void RunPyScript(HMODULE self)
+{
+    HMODULE exe = GetModuleHandleW(nullptr);
+    auto gilEnsure = reinterpret_cast<int (*)(void)>(GetProcAddress(exe, "PyGILState_Ensure"));
+    auto gilRelease = reinterpret_cast<void (*)(int)>(GetProcAddress(exe, "PyGILState_Release"));
+    auto run = reinterpret_cast<int (*)(const char*)>(GetProcAddress(exe, "PyRun_SimpleString"));
+    if (!run) {
+        Log(L"Python: PyRun_SimpleString 未导出，放弃脚本方案");
+        return;
+    }
+
+    wchar_t dllPath[MAX_PATH] = { 0 };
+    GetModuleFileNameW(self, dllPath, MAX_PATH);
+    std::wstring wdir(dllPath);
+    const size_t slash = wdir.find_last_of(L"\\/");
+    wdir = (slash == std::wstring::npos) ? std::wstring() : wdir.substr(0, slash + 1);
+    char dirA[MAX_PATH * 2] = { 0 };
+    WideCharToMultiByte(CP_ACP, 0, wdir.c_str(), -1, dirA, sizeof(dirA), nullptr, nullptr);
+    std::string dir(dirA);
+    for (char& c : dir) if (c == '\\') c = '/';
+
+    const std::string outPath = dir + "pyprobe_out.txt";
+    const std::string errPath = dir + "pyerr.txt";
+    const std::string pyPath  = dir + "pyprobe_script.py";
+
+    auto fill = [](std::string tpl, const char* token, const std::string& value) {
+        const size_t pos = tpl.find(token);
+        if (pos != std::string::npos) tpl.replace(pos, strlen(token), value);
+        return tpl;
+    };
+
+    // 用 C++ 原始字符串构造脚本：反斜杠原样进入 Python，不再有转义层级
+    static const char* kSetup = R"PY(
+import sys
+_o_out, _o_err = sys.stdout, sys.stderr
+_f = open(r"@ERR@", "w", buffering=1)
+sys.stderr = _f
+sys.stdout = _f
+)PY";
+
+    static const char* kScript = R"PY(
+import sys, gc, traceback
+p = r"@OUT@"
+try:
+    lines = []
+    # 行走阶段的活动场景可能是 GhostWalkScene，按「实体数最多」挑
+    cands = []
+    for o in gc.get_objects():
+        try:
+            t = type(o).__name__
+            if t in ('GhostWalkGambleScene', 'GhostWalkScene'):
+                n = len(getattr(o, 'entities', {}) or {})
+                cands.append((n, t, o))
+        except Exception:
+            pass
+    cands.sort(key=lambda x: -x[0])
+    lines.append('scenes=' + ','.join('%s:%d' % (c[1], c[0]) for c in cands[:6]))
+    if not cands:
+        lines.append('NO SCENE')
+    else:
+        sc = cands[0][2]
+        lines.append('picked=%s entities=%d' % (cands[0][1], cands[0][0]))
+        lines.append('gameState=%s' % getattr(sc, 'gameState', None))
+        for name in ('entities', 'heroEntities', 'monsterEntities', 'npcEntities'):
+            d = getattr(sc, name, None)
+            if type(d) is dict:
+                lines.append('%s n=%d' % (name, len(d)))
+        for name in ('monsterEntities', 'heroEntities', 'entities'):
+            d = getattr(sc, name, None)
+            if type(d) is dict and len(d) > 0:
+                k = list(d.keys())[0]
+                e = d[k]
+                lines.append('ENTITY %s key=%s type=%s' % (name, k, type(e).__name__))
+                dd = getattr(e, '__dict__', None)
+                if type(dd) is dict:
+                    for kk in list(dd.keys())[:45]:
+                        try:
+                            lines.append('   %s = %s' % (kk, repr(dd[kk])[:160]))
+                        except Exception:
+                            pass
+                break
+        ms = [m for m in dir(sc) if any(t in m.lower() for t in ('pos', 'screen', 'world', 'camera', 'pick'))]
+        lines.append('scene_pos_methods=' + ','.join(ms)[:400])
+except:
+    lines.append(traceback.format_exc())
+try:
+    f = open(p, 'w')
+    f.write('\n'.join(lines))
+    f.close()
+except:
+    pass
+)PY";
+
+    const std::string setup = fill(kSetup, "@ERR@", errPath);
+    const std::string script = fill(kScript, "@OUT@", outPath);
+
+    if (FILE* fp = fopen(pyPath.c_str(), "wb")) {
+        fwrite(script.data(), 1, script.size(), fp);
+        fclose(fp);
+    }
+
+    int st = gilEnsure ? gilEnsure() : 0;
+    run(setup.c_str());
+    const std::string execCmd =
+        "exec(compile(open(r\"" + pyPath + "\").read(), 'pyprobe', 'exec'))";
+    Log(L"Python: 执行 %hs", pyPath.c_str());
+    const int rc = run(execCmd.c_str());
+    run("import sys\ntry:/n    sys.stdout, sys.stderr = _o_out, _o_err\n    _f.close()\nexcept:/n    pass\n");
+    if (gilRelease && st) gilRelease(st);
+
+    Log(L"Python: 执行结束 rc=%d，输出 %hs / 错误 %hs", rc,
+        outPath.c_str(), errPath.c_str());
+    if (rc != 0) {
+        auto errFetch = reinterpret_cast<void (*)(void**, void**, void**)>(GetProcAddress(exe, "PyErr_Fetch"));
+        auto objStr = reinterpret_cast<void* (*)(void*)>(GetProcAddress(exe, "PyObject_Str"));
+        auto asUtf8 = reinterpret_cast<const char* (*)(void*)>(GetProcAddress(exe, "PyUnicode_AsUTF8"));
+        if (errFetch && objStr) {
+            void* etype = nullptr; void* evalue = nullptr; void* etb = nullptr;
+            errFetch(&etype, &evalue, &etb);
+            if (evalue) {
+                void* text = objStr(evalue);
+                const char* utf8 = (text && asUtf8) ? asUtf8(text) : nullptr;
+                Log(L"Python 异常: %hs", utf8 ? utf8 : "(无法转成文本)");
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 百鬼夜行名单读取（正式路径）。
+// 游戏是 Python 3，场景对象 scenemembers.GhostWalkGambleScene.GhostWalkGambleScene
+// 上直接挂着：
+//   GhostList     当前行走中的式神 id 列表
+//   FairGhostList 本轮全部式神 id（一轮 36 个）
+//   BeanNum / index / chooseIndex 等状态
+// 做法：注入时在 __main__ 里定义一次 _gw_find/_gw_poll（gc 只扫一次，结果缓存），
+// 之后每秒只调 _gw_poll，把名单写进状态文件，C++ 侧读文件填共享内存。
+// ============================================================================
+static std::string g_gwStatePath;
+
+static std::string ProbeFlagPath(HMODULE self)
+{
+    wchar_t dllPath[MAX_PATH] = { 0 };
+    GetModuleFileNameW(self, dllPath, MAX_PATH);
+    std::wstring wdir(dllPath);
+    const size_t slash = wdir.find_last_of(L"\\/");
+    wdir = (slash == std::wstring::npos) ? std::wstring() : wdir.substr(0, slash + 1);
+    char dirA[MAX_PATH * 2] = { 0 };
+    WideCharToMultiByte(CP_ACP, 0, wdir.c_str(), -1, dirA, sizeof(dirA), nullptr, nullptr);
+    std::string dir(dirA);
+    for (char& c : dir) if (c == '\\') c = '/';
+    return dir + "probe_entities.flag";
+}
+
+static void EnsureGwBridge(HMODULE self)
+{
+    HMODULE exe = GetModuleHandleW(nullptr);
+    auto run = reinterpret_cast<int (*)(const char*)>(GetProcAddress(exe, "PyRun_SimpleString"));
+    auto gilEnsure = reinterpret_cast<int (*)(void)>(GetProcAddress(exe, "PyGILState_Ensure"));
+    auto gilRelease = reinterpret_cast<void (*)(int)>(GetProcAddress(exe, "PyGILState_Release"));
+    if (!run) return;
+
+    wchar_t dllPath[MAX_PATH] = { 0 };
+    GetModuleFileNameW(self, dllPath, MAX_PATH);
+    std::wstring wdir(dllPath);
+    const size_t slash = wdir.find_last_of(L"\\/");
+    wdir = (slash == std::wstring::npos) ? std::wstring() : wdir.substr(0, slash + 1);
+    char dirA[MAX_PATH * 2] = { 0 };
+    WideCharToMultiByte(CP_ACP, 0, wdir.c_str(), -1, dirA, sizeof(dirA), nullptr, nullptr);
+    std::string dir(dirA);
+    for (char& c : dir) if (c == '\\') c = '/';
+    g_gwStatePath = dir + "gw_state.txt";
+
+    static const char* kBridge = R"PY(
+import gc
+_gw = None
+def _gw_find():
+    # 同类型可能有多个实例（面板场景/行走场景），取 FairGhostList 最长的那个
+    global _gw
+    best = None
+    bestn = -1
+    for o in gc.get_objects():
+        try:
+            if type(o).__name__ == 'GhostWalkGambleScene' and hasattr(o, 'FairGhostList'):
+                n = len(getattr(o, 'FairGhostList') or [])
+                if n > bestn:
+                    bestn = n
+                    best = o
+        except Exception:
+            pass
+    if best is None:
+        return False
+    _gw = best
+    return True
+def _gw_poll(path):
+    global _gw
+    # 缓存的实例可能已被销毁或清空（换场景/回合结束），空了就重扫
+    if _gw is not None:
+        try:
+            if len(getattr(_gw, 'FairGhostList', []) or []) == 0:
+                _gw = None
+        except Exception:
+            _gw = None
+    if _gw is None and not _gw_find():
+        fh = open(path, 'w')
+        fh.write('none')
+        fh.close()
+        return 'none'
+    try:
+        g = list(getattr(_gw, 'GhostList', []) or [])
+        f = list(getattr(_gw, 'FairGhostList', []) or [])
+        bean = int(getattr(_gw, 'BeanNum', -1))
+        idx = int(getattr(_gw, 'index', -1))
+        choose = int(getattr(_gw, 'chooseIndex', -1))
+        s = '%d|%d|%d|%d|%s|%s' % (idx, bean, choose, len(f),
+                                   ','.join(str(x) for x in g),
+                                   ','.join(str(x) for x in f))
+        fh = open(path, 'w')
+        fh.write(s)
+        fh.close()
+        return s
+    except Exception as e:
+        return 'err ' + str(e)
+)PY";
+
+    const int st = gilEnsure ? gilEnsure() : 0;
+    run(kBridge);
+    if (gilRelease && st) gilRelease(st);
+    Log(L"Python: 名单桥已装载，状态文件 %hs", g_gwStatePath.c_str());
+}
+
+// 读状态文件并填充共享内存帧；返回是否有有效名单
+static uint32_t FillGhostFrame(Dx11EntityShared& frame)
+{
+    if (g_gwStatePath.empty()) return 0;
+    FILE* fp = fopen(g_gwStatePath.c_str(), "rb");
+    if (!fp) return 0;
+    char buf[8192] = { 0 };
+    const size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+    fclose(fp);
+    if (n == 0) return 0;
+    buf[n] = 0;
+
+    // 格式: index|bean|choose|count|ghostcsv|faircsv
+    char* p1 = strchr(buf, '|'); if (!p1) return 0; *p1 = 0;
+    char* p2 = strchr(p1 + 1, '|'); if (!p2) return 0; *p2 = 0;
+    char* p3 = strchr(p2 + 1, '|'); if (!p3) return 0; *p3 = 0;
+    char* p4 = strchr(p3 + 1, '|'); if (!p4) return 0; *p4 = 0;
+    char* p5 = strchr(p4 + 1, '|'); if (!p5) return 0; *p5 = 0;
+    const int idx = atoi(buf);
+    const int bean = atoi(p1 + 1);
+    const int choose = atoi(p2 + 1);
+    const int count = atoi(p3 + 1);
+    const char* ghostCsv = p4 + 1;
+    const char* fairCsv = p5 + 1;
+
+    // 以 FairGhostList 为准逐条写入；x=序号，y=1 表示当前行走中
+    uint32_t n2 = 0;
+    const char* cur = fairCsv;
+    while (*cur && n2 < kEntityCapacity) {
+        char* end = nullptr;
+        const long id = strtol(cur, &end, 10);
+        if (end == cur) break;
+        cur = (*end == ',') ? end + 1 : end;
+
+        auto& e = frame.entities[n2];
+        e.addr = static_cast<uint64_t>(id) | (static_cast<uint64_t>(n2) << 32);  // 每条唯一，避免上层按 addr 去重折叠
+        e.x = static_cast<float>(n2);
+        e.y = 0.0f;
+        e.vx = 0.0f;
+        e.heroId = static_cast<uint32_t>(id);
+        e.obs = static_cast<uint32_t>(count);
+        memset(e.name, 0, sizeof(e.name));
+        ++n2;
+    }
+
+    // 3 选 1 候选（押注阶段 = GhostList）
+    uint32_t oc = 0;
+    const char* g = ghostCsv;
+    while (*g && oc < 4) {
+        char* ge = nullptr;
+        const long gid = strtol(g, &ge, 10);
+        if (ge == g) break;
+        frame.optionIds[oc++] = static_cast<uint32_t>(gid);
+        g = (*ge == ',') ? ge + 1 : ge;
+    }
+    for (uint32_t k = oc; k < 4; ++k) frame.optionIds[k] = 0;
+
+    frame.entityCount = n2;
+    frame.trackTotal = static_cast<uint32_t>(count);
+    frame.optionCount = oc;
+    frame.beanNum = static_cast<uint32_t>(bean);
+    frame.chooseIndex = static_cast<uint32_t>(choose);
+    frame.status = n2 ? 0 : 1;
+    (void)idx;
+    return n2;
+}
+
+// 全盘结构化枚举 PyDictObject，按 key 名匹配
+static void RunDictProbe() {
+    const auto regs = ListRegions();
+    size_t candidates = 0, matched = 0;
+    std::vector<Candidate> hits;
+    std::vector<std::string> seenKeys;
+    std::vector<uint8_t> buf;
+
+    for (const auto& r : regs) {
+        const uint64_t chunk = 8ull << 20;
+        for (uint64_t off = 0; off < r.size; off += chunk) {
+            const uint64_t n = (std::min)(chunk, r.size - off);
+            buf.resize(static_cast<size_t>(n));
+            if (entityscan::CopySEH(buf.data(),
+                    reinterpret_cast<const void*>(r.base + off), static_cast<size_t>(n))
+                < n) continue;
+
+            for (uint64_t i = 0; i + 48 <= n; i += 8) {
+                uint64_t refcnt = 0, type = 0, fill = 0, used = 0, mask = 0, table = 0;
+                memcpy(&refcnt, buf.data() + i, 8);
+                if (refcnt == 0 || refcnt > 1000000ull) continue;
+                memcpy(&type, buf.data() + i + 8, 8);
+                if (type < 0x10000) continue;
+                memcpy(&fill, buf.data() + i + 16, 8);
+                memcpy(&used, buf.data() + i + 24, 8);
+                if (used == 0 || used > 2048 || fill < used || fill > 8192) continue;
+                memcpy(&mask, buf.data() + i + 32, 8);
+                if (mask < 7 || mask > 4095 || (mask & (mask + 1)) != 0) continue;
+                memcpy(&table, buf.data() + i + 40, 8);
+                if (table < 0x10000) continue;
+
+                ++candidates;
+                if (g_dumpedCandidates < 3) {
+                    ++g_dumpedCandidates;
+                    DumpCandidate(r.base + off + i, table, mask, used);
+                }
+                if (candidates > 4000 || hits.size() >= 8) continue;
+                CheckDictObject(r.base + off + i, table, mask, used, hits, seenKeys);
+            }
+        }
+    }
+
+    if (!hits.empty()) {
+        matched = hits.size();
+        Log(L"Python dict 探针: 候选 %llu, 命中 %llu", (unsigned long long)candidates,
+            (unsigned long long)matched);
+        for (const auto& h : hits) {
+            Log(L"  dict=0x%llx key=%hs value=0x%llx",
+                (unsigned long long)h.dictAddr, h.key.c_str(),
+                (unsigned long long)h.value);
+            // value 多半是 list：dump 头与前几个元素
+            const uint64_t ref = ReadU64(h.value);
+            const uint64_t type = ReadU64(h.value + 8);
+            const uint64_t size = ReadU64(h.value + 16);
+            const uint64_t item = ReadU64(h.value + 24);
+            Log(L"    value ref=%llu type=0x%llx size=%lld ob_item=0x%llx",
+                (unsigned long long)ref, (unsigned long long)type,
+                (long long)size, (unsigned long long)item);
+            if (size > 0 && size < 4096 && item > 0x10000) {
+                const uint64_t k = (std::min)(size, (uint64_t)4);
+                for (uint64_t e = 0; e < k; ++e) {
+                    const uint64_t el = ReadU64(item + e * 8);
+                    if (el < 0x10000) continue;
+                    const uint64_t esz = ReadU64(el + 16);
+                    Log(L"      elem[%llu]=0x%llx size=%lld d16=%.2f d24=%.2f d32=%.2f",
+                        (unsigned long long)e, (unsigned long long)el, (long long)esz,
+                        ReadF64(el + 16), ReadF64(el + 24), ReadF64(el + 32));
+                }
+            }
+        }
+    } else {
+        Log(L"Python dict 探针: 区域 %llu, 候选 %llu, 未命中目标 key",
+            (unsigned long long)regs.size(), (unsigned long long)candidates);
+        // 把抓到的 key 名打出来，便于换锚点（每行 8 个）
+        std::string line;
+        for (size_t i = 0; i < seenKeys.size(); ++i) {
+            line += seenKeys[i];
+            line += (i + 1) % 8 == 0 ? "\n" : " ";
+        }
+        if (!line.empty()) {
+            Log(L"  见过的 key 名: %hs", line.c_str());
+        }
+    }
+}
+
+} // namespace pyprobe
+
+static DWORD WINAPI EntityScanWorkerThread(LPVOID) {
+    if (!EnsureEntityShared()) return 1;
+    pyprobe::EnsureGwBridge(g_hModule);
+
+    // 只跑 Python dict 探针，不再做整地址空间差分。
+    // 原 F 通道（按地址 diff float32）已证明只产出噪声：CPython 的 float 是
+    // 不可变对象、赋值即换地址，且每轮要额外常驻 1.2GB 快照、耗时 6~8 秒，
+    // 进场时与游戏自身分配撞车会直接闪退。这里保留 seq 心跳与探针。
     uint32_t seq = 0;
     int passCount = 0;
-
-    auto refreshRegions = [&]() {
-        regions.clear();
-        MEMORY_BASIC_INFORMATION mbi {};
-        LPCVOID addr = nullptr;
-        while (VirtualQuery(addr, &mbi, sizeof(mbi)) == sizeof(mbi)) {
-            const auto base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
-            const auto size = static_cast<size_t>(mbi.RegionSize);
-            if (mbi.State == MEM_COMMIT
-                && (mbi.Type == MEM_PRIVATE || mbi.Type == MEM_MAPPED)
-                && (mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY
-                    | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
-                && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))
-                && size >= kMinRegionBytes && size <= kMaxRegionBytes) {
-                regions.push_back({ base, size });
-            }
-            const auto next = base + size;
-            if (next <= reinterpret_cast<uintptr_t>(addr)) break;
-            addr = reinterpret_cast<LPCVOID>(next);
-        }
-    };
-    refreshRegions();
-
-    auto lastTick = std::chrono::steady_clock::now();
-
     while (!g_entityThreadStop.load()) {
         Sleep(1000);
         if (g_entityThreadStop.load()) break;
 
-        const auto t0 = std::chrono::steady_clock::now();
-        const double dt = std::chrono::duration<double>(t0 - lastTick).count();
-        lastTick = t0;
-        if (dt <= 0.05) continue;
-
         ++passCount;
-        if (passCount % kRegionRefreshEvery == 0) refreshRegions();
 
-        // 1) 区域快照 + 差分 -> mover 行
-        std::vector<Mover> movers;
-        std::vector<std::pair<uintptr_t, std::vector<uint8_t>>> stale;
-        for (const auto& [base, size] : regions) {
-            auto it = prev.find(base);
-            const bool havePrev = it != prev.end() && it->second.size() == size;
-
-            std::vector<uint8_t> cur(size);
-            const size_t got = CopySEH(cur.data(), reinterpret_cast<const void*>(base), size);
-            if (got < size) {
-                // 区域被释放/截断：丢弃旧快照，本轮不差分，下轮重建
-                if (it != prev.end()) prev.erase(it);
-                continue;
-            }
-            if (!havePrev) { prev[base] = std::move(cur); continue; }
-
-            const uint8_t* oldData = it->second.data();
-            const uint8_t* curData = cur.data();
-            bool changed = memcmp(oldData, curData, size) != 0;
-            if (!changed) continue;
-
-            for (size_t off = 0; off + 8 <= size; off += 4) {
-                float now, before, neighbor;
-                memcpy(&now, curData + off, 4);
-                memcpy(&before, oldData + off, 4);
-                memcpy(&neighbor, curData + off + 4, 4);
-                if (!std::isfinite(now) || !std::isfinite(before)) continue;
-                if (now < kNowMin || now > kNowMax) continue;
-                if (now == 0.0f && before == 0.0f) continue;
-                if (!std::isfinite(neighbor) || neighbor == 0.0f
-                    || neighbor < kNowMin || neighbor > kNowMax) continue;
-                const double delta = static_cast<double>(now) - static_cast<double>(before);
-                if (delta <= kDeltaMax || delta >= kDeltaMin) continue;
-                movers.push_back({ base + off, now, neighbor });
-            }
-
-            // it 可能因 unordered_map 迭代失效风险先取出再赋值
-            stale.push_back({ base, std::move(cur) });
-        }
-        for (auto& [b, d] : stale) prev[b] = std::move(d);
-        stale.clear();
-
-        // 2) 噪声簇过滤：x 相邻(≤3.0)聚簇，超大簇(>60 行)整组丢弃
-        std::sort(movers.begin(), movers.end(),
-            [](const Mover& a, const Mover& b) { return a.x < b.x; });
-        {
-            std::vector<Mover> kept;
-            size_t i = 0;
-            while (i < movers.size()) {
-                size_t j = i;
-                while (j + 1 < movers.size()
-                    && movers[j + 1].x - movers[j].x <= kClusterGap) ++j;
-                if (j - i + 1 <= kClusterRowCap)
-                    kept.insert(kept.end(), movers.begin() + i, movers.begin() + j + 1);
-                i = j + 1;
-            }
-            movers = std::move(kept);
-        }
-
-        // 3) 轨迹匹配（预测 x + 半径，取最近）
-        for (auto& tr : tracks) tr.missedTime += dt;
-        std::vector<char> trackHit(tracks.size(), 0);
-        for (const auto& m : movers) {
-            long best = -1;
-            double bestD = 1e30;
-            for (size_t ti = 0; ti < tracks.size(); ++ti) {
-                if (trackHit[ti]) continue;
-                const auto& tr = tracks[ti];
-                const double pred = tr.lastX + tr.vx * dt;
-                const double d = fabs(m.x - pred);
-                const double radius = kMatchRadius + fabs(tr.vx) * dt;
-                if (d < radius && d < bestD) { bestD = d; best = static_cast<long>(ti); }
-            }
-            if (best < 0) continue;
-
-            auto& tr = tracks[static_cast<size_t>(best)];
-            const double instantVx = (static_cast<double>(m.x) - tr.lastX) / dt;
-            if (tr.obs == 0) tr.vx = instantVx;
-            else tr.vx = tr.vx * 0.5 + instantVx * 0.5;
-            tr.lastX = m.x;
-            tr.lastY = m.y;
-            tr.addr = m.addr;
-            tr.yMin = std::min(tr.yMin, static_cast<double>(m.y));
-            tr.yMax = std::max(tr.yMax, static_cast<double>(m.y));
-            tr.missedTime = 0;
-            ++tr.obs;
-            trackHit[best] = 1;
-
-            // 归属：±512B 邻近 u32 ∈ [200,700] 距 x 地址最近者（参考值）
-            uint8_t buf[1024];
-            if (m.addr > 512) {
-                const size_t got = CopySEH(buf,
-                    reinterpret_cast<const void*>(m.addr - 512), 1024);
-                if (got == 1024) {
-                    uint32_t bestId = 0;
-                    double bestIdD = 1e30;
-                    for (size_t o = 0; o + 4 <= 1024; o += 4) {
-                        uint32_t v;
-                        memcpy(&v, buf + o, 4);
-                        if (v < 200 || v > 700) continue;
-                        const double d = fabs(static_cast<double>(o) - 508.0);
-                        if (d < bestIdD) { bestIdD = d; bestId = v; }
-                    }
-                    if (bestId) tr.heroId = bestId;
-                }
-            }
-        }
-
-        // 4) 新轨迹（未匹配 mover，且不与任何已知轨迹当前位置过近）
-        for (const auto& m : movers) {
-            bool hasNear = false;
-            for (const auto& tr : tracks) {
-                if (fabs(m.x - tr.lastX) < 8.0) { hasNear = true; break; }
-            }
-            if (hasNear) continue;
-            Track tr;
-            tr.firstX = tr.lastX = m.x;
-            tr.lastY = m.y;
-            tr.addr = m.addr;
-            tr.vx = -1.0f;
-            tr.obs = 1;
-            tracks.push_back(std::move(tr));
-        }
-
-        // 5) 超时清理 + 硬上限
-        tracks.erase(std::remove_if(tracks.begin(), tracks.end(),
-            [](const Track& tr) { return tr.missedTime > kTrackTimeout; }),
-            tracks.end());
-        if (tracks.size() > kTrackHardCap) {
-            tracks.erase(std::remove_if(tracks.begin(), tracks.end(),
-                [](const Track& tr) { return tr.obs <= 1; }), tracks.end());
-        }
-
-        // 6) 写共享内存（先本地组帧，单次 memcpy 入映射视图）
         Dx11EntityShared frame { };
         frame.magic = kEntityMagic;
         frame.version = kEntityVersion;
-        frame.status = 0;
-        uint32_t n = 0;
-        for (const auto& tr : tracks) {
-            if (n >= kEntityCapacity) break;
-            auto& e = frame.entities[n];
-            e.addr = tr.addr;
-            e.x = static_cast<float>(tr.lastX);
-            e.y = static_cast<float>(tr.lastY);
-            e.vx = static_cast<float>(tr.vx);
-            e.heroId = tr.heroId;
-            e.obs = tr.obs;
-            memset(e.name, 0, sizeof(e.name));
-            ++n;
-        }
-        frame.entityCount = n;
-        frame.trackTotal = static_cast<uint32_t>(tracks.size());
-        frame.scanMs = static_cast<uint32_t>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - t0).count());
+        frame.status = 1;
         frame.sequence = ++seq;
+
+        // 每秒让游戏自己的 Python 刷新一次名单，再读回来填帧
+        if (passCount >= 3) {
+            HMODULE exe = GetModuleHandleW(nullptr);
+            auto run = reinterpret_cast<int (*)(const char*)>(
+                GetProcAddress(exe, "PyRun_SimpleString"));
+            auto gilEnsure = reinterpret_cast<int (*)(void)>(
+                GetProcAddress(exe, "PyGILState_Ensure"));
+            auto gilRelease = reinterpret_cast<void (*)(int)>(
+                GetProcAddress(exe, "PyGILState_Release"));
+            if (run && !pyprobe::g_gwStatePath.empty()) {
+                char cmd[512];
+                snprintf(cmd, sizeof(cmd), "_gw_poll(r'%s')", pyprobe::g_gwStatePath.c_str());
+                // GIL 竞争退避：一次调用超过 400ms 说明在和游戏抢锁，跳过后续几次
+                static int backoff = 0;
+                if (backoff > 0) {
+                    --backoff;
+                } else {
+                    static auto errClear = reinterpret_cast<void (*)(void)>(
+                        GetProcAddress(exe, "PyErr_Clear"));
+                    const DWORD t0 = GetTickCount();
+                    const int st = gilEnsure ? gilEnsure() : 0;
+                    const int prc = run(cmd);
+                    if (prc != 0 && errClear) errClear();   // 不清会把悬空异常留给后续调用
+                    if (gilRelease && st) gilRelease(st);
+                    if (GetTickCount() - t0 > 400) backoff = 5;
+                }
+            }
+            pyprobe::FillGhostFrame(frame);
+        }
+
         if (g_entitySharedView) {
             memcpy(g_entitySharedView, &frame, sizeof(frame));
+        }
+
+        // 重探针改为「看到标志文件才跑一次」，避免频繁占用 GIL 拖死游戏
+        {
+            static const std::string flag = pyprobe::ProbeFlagPath(g_hModule);
+            if (!flag.empty() && GetFileAttributesA(flag.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                DeleteFileA(flag.c_str());
+                pyprobe::RunPyScript(g_hModule);
+            }
         }
     }
     return 0;
