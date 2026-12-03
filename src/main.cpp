@@ -335,6 +335,8 @@ namespace entityscan {
 // 指针，最后按 PyListObject 布局 dump 前几个元素。
 // 全部读取走 CopySEH，非法地址只是返回失败，不会崩。
 // ============================================================================
+extern "C" __declspec(dllexport) DWORD CaptureFrame(const wchar_t* savePath);
+
 namespace pyprobe {
 
 static bool ReadSelf(uint64_t addr, void* dst, size_t size) {
@@ -479,6 +481,7 @@ static void RunPyScript(HMODULE self)
     auto gilEnsure = reinterpret_cast<int (*)(void)>(GetProcAddress(exe, "PyGILState_Ensure"));
     auto gilRelease = reinterpret_cast<void (*)(int)>(GetProcAddress(exe, "PyGILState_Release"));
     auto run = reinterpret_cast<int (*)(const char*)>(GetProcAddress(exe, "PyRun_SimpleString"));
+    auto errClear = reinterpret_cast<void (*)(void)>(GetProcAddress(exe, "PyErr_Clear"));
     if (!run) {
         Log(L"Python: PyRun_SimpleString 未导出，放弃脚本方案");
         return;
@@ -493,98 +496,16 @@ static void RunPyScript(HMODULE self)
     WideCharToMultiByte(CP_ACP, 0, wdir.c_str(), -1, dirA, sizeof(dirA), nullptr, nullptr);
     std::string dir(dirA);
     for (char& c : dir) if (c == '\\') c = '/';
-
     const std::string outPath = dir + "pyprobe_out.txt";
-    const std::string errPath = dir + "pyerr.txt";
-    const std::string pyPath  = dir + "pyprobe_script.py";
 
-    auto fill = [](std::string tpl, const char* token, const std::string& value) {
-        const size_t pos = tpl.find(token);
-        if (pos != std::string::npos) tpl.replace(pos, strlen(token), value);
-        return tpl;
-    };
-
-    // 用 C++ 原始字符串构造脚本：反斜杠原样进入 Python，不再有转义层级
-    static const char* kSetup = R"PY(
-import sys
-_o_out, _o_err = sys.stdout, sys.stderr
-_f = open(r"@ERR@", "w", buffering=1)
-sys.stderr = _f
-sys.stdout = _f
-)PY";
-
-    static const char* kScript = R"PY(
-import sys, gc, traceback
-p = r"@OUT@"
-try:
-    lines = []
-    # 行走阶段的活动场景可能是 GhostWalkScene，按「实体数最多」挑
-    cands = []
-    for o in gc.get_objects():
-        try:
-            t = type(o).__name__
-            if t in ('GhostWalkGambleScene', 'GhostWalkScene'):
-                n = len(getattr(o, 'entities', {}) or {})
-                cands.append((n, t, o))
-        except Exception:
-            pass
-    cands.sort(key=lambda x: -x[0])
-    lines.append('scenes=' + ','.join('%s:%d' % (c[1], c[0]) for c in cands[:6]))
-    if not cands:
-        lines.append('NO SCENE')
-    else:
-        sc = cands[0][2]
-        lines.append('picked=%s entities=%d' % (cands[0][1], cands[0][0]))
-        lines.append('gameState=%s' % getattr(sc, 'gameState', None))
-        for name in ('entities', 'heroEntities', 'monsterEntities', 'npcEntities'):
-            d = getattr(sc, name, None)
-            if type(d) is dict:
-                lines.append('%s n=%d' % (name, len(d)))
-        for name in ('monsterEntities', 'heroEntities', 'entities'):
-            d = getattr(sc, name, None)
-            if type(d) is dict and len(d) > 0:
-                k = list(d.keys())[0]
-                e = d[k]
-                lines.append('ENTITY %s key=%s type=%s' % (name, k, type(e).__name__))
-                dd = getattr(e, '__dict__', None)
-                if type(dd) is dict:
-                    for kk in list(dd.keys())[:45]:
-                        try:
-                            lines.append('   %s = %s' % (kk, repr(dd[kk])[:160]))
-                        except Exception:
-                            pass
-                break
-        ms = [m for m in dir(sc) if any(t in m.lower() for t in ('pos', 'screen', 'world', 'camera', 'pick'))]
-        lines.append('scene_pos_methods=' + ','.join(ms)[:400])
-except:
-    lines.append(traceback.format_exc())
-try:
-    f = open(p, 'w')
-    f.write('\n'.join(lines))
-    f.close()
-except:
-    pass
-)PY";
-
-    const std::string setup = fill(kSetup, "@ERR@", errPath);
-    const std::string script = fill(kScript, "@OUT@", outPath);
-
-    if (FILE* fp = fopen(pyPath.c_str(), "wb")) {
-        fwrite(script.data(), 1, script.size(), fp);
-        fclose(fp);
-    }
-
-    int st = gilEnsure ? gilEnsure() : 0;
-    run(setup.c_str());
-    const std::string execCmd =
-        "exec(compile(open(r\"" + pyPath + "\").read(), 'pyprobe', 'exec'))";
-    Log(L"Python: 执行 %hs", pyPath.c_str());
-    const int rc = run(execCmd.c_str());
-    run("import sys\ntry:/n    sys.stdout, sys.stderr = _o_out, _o_err\n    _f.close()\nexcept:/n    pass\n");
+    // 直接调桥里的函数：局部变量不落进游戏 __main__ 的全局命名空间
+    const std::string cmd = "_gw_probe(r\"" + outPath + "\")";
+    const int st = gilEnsure ? gilEnsure() : 0;
+    const int rc = run(cmd.c_str());
+    if (rc != 0 && errClear) errClear();
     if (gilRelease && st) gilRelease(st);
 
-    Log(L"Python: 执行结束 rc=%d，输出 %hs / 错误 %hs", rc,
-        outPath.c_str(), errPath.c_str());
+    Log(L"Python: 探针执行 rc=%d，输出 %hs", rc, outPath.c_str());
     if (rc != 0) {
         auto errFetch = reinterpret_cast<void (*)(void**, void**, void**)>(GetProcAddress(exe, "PyErr_Fetch"));
         auto objStr = reinterpret_cast<void* (*)(void*)>(GetProcAddress(exe, "PyObject_Str"));
@@ -601,16 +522,6 @@ except:
     }
 }
 
-// ============================================================================
-// 百鬼夜行名单读取（正式路径）。
-// 游戏是 Python 3，场景对象 scenemembers.GhostWalkGambleScene.GhostWalkGambleScene
-// 上直接挂着：
-//   GhostList     当前行走中的式神 id 列表
-//   FairGhostList 本轮全部式神 id（一轮 36 个）
-//   BeanNum / index / chooseIndex 等状态
-// 做法：注入时在 __main__ 里定义一次 _gw_find/_gw_poll（gc 只扫一次，结果缓存），
-// 之后每秒只调 _gw_poll，把名单写进状态文件，C++ 侧读文件填共享内存。
-// ============================================================================
 static std::string g_gwStatePath;
 
 static std::string ProbeFlagPath(HMODULE self)
@@ -627,12 +538,70 @@ static std::string ProbeFlagPath(HMODULE self)
     return dir + "probe_entities.flag";
 }
 
+static std::wstring ModuleFilePathW(HMODULE self, const wchar_t* name)
+{
+    wchar_t dllPath[MAX_PATH] = { 0 };
+    GetModuleFileNameW(self, dllPath, MAX_PATH);
+    std::wstring wdir(dllPath);
+    const size_t slash = wdir.find_last_of(L"\\/");
+    wdir = (slash == std::wstring::npos) ? std::wstring() : wdir.substr(0, slash + 1);
+    return wdir + name;
+}
+
+static std::string ModuleFilePath(HMODULE self, const char* name)
+{
+    wchar_t dllPath[MAX_PATH] = { 0 };
+    GetModuleFileNameW(self, dllPath, MAX_PATH);
+    std::wstring wdir(dllPath);
+    const size_t slash = wdir.find_last_of(L"\\/");
+    wdir = (slash == std::wstring::npos) ? std::wstring() : wdir.substr(0, slash + 1);
+    char dirA[MAX_PATH * 2] = { 0 };
+    WideCharToMultiByte(CP_ACP, 0, wdir.c_str(), -1, dirA, sizeof(dirA), nullptr, nullptr);
+    std::string dir(dirA);
+    for (char& c : dir) if (c == '\\') c = '/';
+    return dir + name;
+}
+
+static HANDLE g_gwWatchThread = nullptr;
+
+// 连续采样线程：分块调用 _gw_auto（每块 30s），块间可响应停止，
+// 保证 60s 的行走窗口内每 0.2s 都有一帧，不会漏掉实体生成。
+static DWORD WINAPI GwWatchWorker(LPVOID)
+{
+    HMODULE exe = GetModuleHandleW(nullptr);
+    auto run = reinterpret_cast<int (*)(const char*)>(GetProcAddress(exe, "PyRun_SimpleString"));
+    auto gilEnsure = reinterpret_cast<int (*)(void)>(GetProcAddress(exe, "PyGILState_Ensure"));
+    auto gilRelease = reinterpret_cast<void (*)(int)>(GetProcAddress(exe, "PyGILState_Release"));
+    auto errClear = reinterpret_cast<void (*)(void)>(GetProcAddress(exe, "PyErr_Clear"));
+    if (!run) return 0;
+
+    const std::string out  = ModuleFilePath(g_hModule, "pyprobe_out.txt");
+    const std::string stop = ModuleFilePath(g_hModule, "stop_watch.flag");
+    DeleteFileA(stop.c_str());
+
+    for (int round = 0; round < 10; ++round) {
+        if (g_entityThreadStop.load()) break;
+        if (GetFileAttributesA(stop.c_str()) != INVALID_FILE_ATTRIBUTES) break;
+        if (pyprobe::g_gwStatePath.empty()) break;
+        char cmd[1024];
+        snprintf(cmd, sizeof(cmd), "_gw_auto(r\"%s\", r\"%s\", 30, r\"%s\")",
+                 out.c_str(), pyprobe::g_gwStatePath.c_str(), stop.c_str());
+        const int st = gilEnsure ? gilEnsure() : 0;
+        const int rc = run(cmd);
+        if (rc != 0 && errClear) errClear();
+        if (gilRelease && st) gilRelease(st);
+        Log(L"Python: 连续采样块 %d rc=%d", round + 1, rc);
+    }
+    return 0;
+}
+
 static void EnsureGwBridge(HMODULE self)
 {
     HMODULE exe = GetModuleHandleW(nullptr);
     auto run = reinterpret_cast<int (*)(const char*)>(GetProcAddress(exe, "PyRun_SimpleString"));
     auto gilEnsure = reinterpret_cast<int (*)(void)>(GetProcAddress(exe, "PyGILState_Ensure"));
     auto gilRelease = reinterpret_cast<void (*)(int)>(GetProcAddress(exe, "PyGILState_Release"));
+    auto errClear = reinterpret_cast<void (*)(void)>(GetProcAddress(exe, "PyErr_Clear"));
     if (!run) return;
 
     wchar_t dllPath[MAX_PATH] = { 0 };
@@ -649,14 +618,19 @@ static void EnsureGwBridge(HMODULE self)
     static const char* kBridge = R"PY(
 import gc
 _gw = None
+_gw_tick = 0
+_gw_seen = {}
+_gw_sing = None
+_gw_birth = {}
+_gw_born_t = {}
+_gw_first_f1 = {}   # 记录每个序号首次看到的浮点，用于判断它是速度还是进度
 def _gw_find():
-    # 同类型可能有多个实例（面板场景/行走场景），取 FairGhostList 最长的那个
     global _gw
     best = None
     bestn = -1
     for o in gc.get_objects():
         try:
-            if type(o).__name__ == 'GhostWalkGambleScene' and hasattr(o, 'FairGhostList'):
+            if 'GhostWalk' in type(o).__name__ and hasattr(o, 'FairGhostList'):
                 n = len(getattr(o, 'FairGhostList') or [])
                 if n > bestn:
                     bestn = n
@@ -667,19 +641,28 @@ def _gw_find():
         return False
     _gw = best
     return True
+
 def _gw_poll(path):
-    global _gw
-    # 缓存的实例可能已被销毁或清空（换场景/回合结束），空了就重扫
+    global _gw, _gw_tick
     if _gw is not None:
         try:
             if len(getattr(_gw, 'FairGhostList', []) or []) == 0:
                 _gw = None
         except Exception:
             _gw = None
-    if _gw is None and not _gw_find():
-        fh = open(path, 'w')
-        fh.write('none')
-        fh.close()
+    # 全堆扫描（9 万对象）代价高，最多每 10 秒一次，避免每秒拖慢游戏
+    if _gw is None:
+        _gw_tick += 1
+        if _gw_tick >= 10:
+            _gw_tick = 0
+            _gw_find()
+    if _gw is None:
+        try:
+            fh = open(path, 'w')
+            fh.write('none')
+            fh.close()
+        except Exception:
+            pass
         return 'none'
     try:
         g = list(getattr(_gw, 'GhostList', []) or [])
@@ -687,24 +670,1067 @@ def _gw_poll(path):
         bean = int(getattr(_gw, 'BeanNum', -1))
         idx = int(getattr(_gw, 'index', -1))
         choose = int(getattr(_gw, 'chooseIndex', -1))
-        s = '%d|%d|%d|%d|%s|%s' % (idx, bean, choose, len(f),
-                                   ','.join(str(x) for x in g),
-                                   ','.join(str(x) for x in f))
-        fh = open(path, 'w')
-        fh.write(s)
-        fh.close()
-        return s
+        line = '%d|%d|%d|%d|%s|%s' % (idx, bean, choose, len(f),
+                                       ','.join(str(x) for x in g),
+                                       ','.join(str(x) for x in f))
+        try:
+            fh = open(path, 'w')
+            fh.write(line)
+            fh.close()
+        except Exception:
+            pass
+        return line
     except Exception as e:
         return 'err ' + str(e)
+
+def _vecnum(v):
+    """把 vector 类型转成 (x,y,z)，失败返回 None。"""
+    if v is None:
+        return None
+    try:
+        return (round(float(v.x), 2), round(float(v.y), 2), round(float(v.z), 2))
+    except Exception:
+        pass
+    try:
+        return (round(float(v[0]), 2), round(float(v[1]), 2), round(float(v[2]), 2))
+    except Exception:
+        pass
+    try:
+        return str(v)[:50]
+    except Exception:
+        return None
+
+
+def _gw_vec3(v):
+    """严格取三维向量；非向量返回 None（_vecnum 会把任意对象转成字符串，不能用于判断）。"""
+    if v is None:
+        return None
+    if type(v) in (int, float, bool, str):
+        return None
+    try:
+        return (round(float(v.x), 2), round(float(v.y), 2), round(float(v.z), 2))
+    except Exception:
+        pass
+    try:
+        return (round(float(v[0]), 2), round(float(v[1]), 2), round(float(v[2]), 2))
+    except Exception:
+        return None
+
+
+def _gw_elem_pos(e):
+    """从一个实体/节点对象取世界坐标：先试引擎取位置方法，再读属性字典。"""
+    for mn in ('GetWorldPosition', 'getWorldPosition', 'GetPosition',
+               'getPosition', 'getPosition3D', 'GetPos', 'getPos',
+               'GetWorldPos', 'getWorldPos'):
+        try:
+            fn = getattr(e, mn, None)
+        except Exception:
+            fn = None
+        if fn is None:
+            continue
+        try:
+            r = _gw_vec3(fn())
+            if r is not None:
+                return r
+        except Exception:
+            pass
+    d = getattr(e, '__dict__', None)
+    if type(d) is dict:
+        for kk in ('worldPosition', 'worldPos', 'world_position',
+                   'position', 'Position', 'pos', 'm_position', 'nodePos'):
+            if kk not in d:
+                continue
+            try:
+                r = _gw_vec3(d[kk])
+                if r is not None:
+                    return r
+            except Exception:
+                pass
+    return None
+
+
+def _gw_elem_id(e):
+    """从实体上取式神 id，取不到返回 -1。"""
+    d = getattr(e, '__dict__', None)
+    if type(d) is dict:
+        for ik in ('heroId', 'ghostId', 'modelId', 'cfgId', 'unitId', 'id'):
+            if ik not in d:
+                continue
+            try:
+                return int(d[ik])
+            except Exception:
+                pass
+    return -1
+
+
+def _gw_pos_scan(sc, skip=(), only=None):
+    """扫场景容器，找元素带真实世界坐标的那些（减速/冰冻下坐标依然准确）。
+    只读一层、每容器最多 12 个元素；一旦锁定字段（only）就只扫它，
+    避免每帧对全部属性做 getattr 把游戏拖卡。"""
+    out = []
+    d = getattr(sc, '__dict__', None)
+    if type(d) is not dict:
+        return out
+    keys = [only] if only else list(d.keys())
+    for k in keys:
+        if k in skip:
+            continue
+        try:
+            v = d[k]
+        except Exception:
+            continue
+        tv = type(v)
+        if tv is list:
+            try:
+                items = v[:12]
+            except Exception:
+                continue
+        elif tv is dict:
+            try:
+                items = list(v.values())[:12]
+            except Exception:
+                continue
+        else:
+            continue
+        pts = []
+        cls = '?'
+        for e in items:
+            if e is None or type(e) in (int, float, bool, str, tuple, list, dict):
+                continue
+            cls = type(e).__name__
+            p = _gw_elem_pos(e)
+            if p is None:
+                continue
+            pts.append((_gw_elem_id(e), p))
+        if pts:
+            try:
+                n = len(v)
+            except Exception:
+                n = len(pts)
+            out.append((k, cls, n, pts))
+    return out
+
+
+def _gw_global_pos(limit=30):
+    """扫一遍全堆，找带世界坐标的 Ghost/Model 对象。
+    只做一层、只看类名、调用方限流，避免上次全堆递归把内存吃爆。"""
+    import gc
+    out = []
+    try:
+        objs = gc.get_objects()
+    except Exception:
+        return out
+    SKIP = ('int', 'float', 'bool', 'str', 'bytes', 'list', 'dict', 'tuple', 'set',
+            'frozenset', 'type', 'function', 'method', 'builtin_function_or_method',
+            'frame', 'traceback', 'code', 'cell', 'module', 'property',
+            'staticmethod', 'classmethod', 'getset_descriptor', 'wrapper_descriptor')
+    for o in objs:
+        try:
+            tn = type(o).__name__
+        except Exception:
+            continue
+        if tn in SKIP:
+            continue
+        if ('Ghost' not in tn) and ('Model' not in tn) and ('Entity' not in tn):
+            continue
+        p = _gw_elem_pos(o)
+        if p is None:
+            continue
+        out.append((tn, _gw_elem_id(o), p))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _gw_auto(out, state, seconds, stopflag):
+    """持续采样：每 0.2s 记一次实体数量，实体出现后 dump 一次字段。
+    行走只有 60s 左右，必须连续采样而不是隔几秒探一次。"""
+    import gc, time, traceback, os
+    SAFE = ('int', 'float', 'bool', 'str', 'tuple', 'list', 'dict', 'NoneType')
+    # 分块调用（C++ 侧每 30s 一次），续写已有时间线
+    lines = []
+    try:
+        if os.path.exists(out):
+            lines = open(out).read().split('\n')[-260:]
+    except Exception:
+        lines = []
+    seen = {}
+    best = -1
+    marker = os.path.join(os.path.dirname(out), 'probe_dumped.flag')
+    try:
+        dumped = os.path.exists(marker)
+    except Exception:
+        dumped = False
+    sc = None
+    meta_done = False
+    t0 = time.time()
+    lines.append('--- round start')
+    # 列表去重键按轮重置，否则长度不变就再也不 dump（F[] 曾因此一直缺失）
+    for _k in ('L_FairGhostInfoList', 'L_EffectGhostInfoList', 'L_ChoosenModelList'):
+        _gw_seen.pop(_k, None)
+    last_scan = -99.0
+    last_state = 0.0
+    last_meta_t = 0.0
+    posn = 0
+
+    def flush():
+        try:
+            fh = open(out, 'w')
+            fh.write('\n'.join(lines[-1500:]))
+            fh.close()
+        except Exception:
+            pass
+
+    lines.append('auto start')
+    flush()
+    while (time.time() - t0) < seconds:
+        try:
+            if os.path.exists(stopflag):
+                lines.append('stop flag at %.1f' % (time.time() - t0))
+                break
+        except Exception:
+            pass
+        now = time.time()
+        try:
+            # 当前场景不是行走场景（已切到结算/押注）就丢掉重找，
+            # 否则一个 30s 采样块会全部耗在 GhostWalkRewardScene 上，
+            # C++ 那边只能读到上一局残留的 gw_targets，位置全错。
+            if sc is not None:
+                try:
+                    if getattr(sc, 'IsWalkStart', None) is not True:
+                        sc = None
+                except Exception:
+                    sc = None
+            if sc is None and (now - last_scan) > 2.0:
+                last_scan = now
+                global _gw_sing
+                cand = []
+                for o in gc.get_objects():
+                    try:
+                        tn = type(o).__name__
+                        if _gw_sing is None and tn == 'GhostWalkSingleton':
+                            _gw_sing = o
+                        if 'Ghost' in tn and hasattr(o, 'monsterEntities'):
+                            sc2 = 0
+                            for nm3 in ('EffectGhostList', 'entities', 'monsterEntities',
+                                        'heroEntities', 'npcEntities'):
+                                try:
+                                    v = getattr(o, nm3, None)
+                                    if type(v) is dict or type(v) is list:
+                                        sc2 += len(v) * (10 if nm3 == 'EffectGhostList' else 1)
+                                except Exception:
+                                    pass
+                            try:
+                                if getattr(o, 'IsSceneObjectsLoaded', False):
+                                    sc2 += 5
+                            except Exception:
+                                pass
+                            cand.append((sc2, tn, o))
+                    except Exception:
+                        pass
+                if cand:
+                    # 优先选「正在行走」的场景（有 IsWalkStart 且为 True）。
+                    # GambleScene 因为 FairGhostList 有 36 条会拿高分，但它没有
+                    # IsWalkStart，选中它会让状态文件一直是 walk=0。
+                    cand.sort(key=lambda x: -x[0])
+                    picked = None
+                    for _s, _tn, _o in cand:
+                        try:
+                            if getattr(_o, 'IsWalkStart', None) is True:
+                                picked = (_s, _tn, _o)
+                                break
+                        except Exception:
+                            pass
+                    if picked is None:
+                        picked = cand[0]
+                    sc = picked[2]
+                    lines.append('scene=%s id=%x score=%d cands=%d walk=%s' % (
+                        picked[1], id(sc), picked[0], len(cand),
+                        getattr(sc, 'IsWalkStart', None)))
+                    flush()
+            if sc is not None:
+                # 场景一出现就拆 entityMap：n=4 且值是 dict，极可能是按阵营分的实体表
+                if not meta_done:
+                    meta_done = True
+                    try:
+                        em = getattr(sc, 'entityMap', None)
+                        if type(em) is dict:
+                            lines.append('META entityMap n=%d keys=%s' % (len(em), str(list(em.keys())[:8])))
+                            for k in list(em.keys())[:6]:
+                                inner = em[k]
+                                tn3 = type(inner).__name__
+                                if tn3 == 'dict':
+                                    ik = list(inner.keys())[:6]
+                                    first_cls = ''
+                                    if len(inner) > 0:
+                                        first_cls = type(inner[list(inner.keys())[0]]).__name__
+                                    lines.append('   em[%s] dict n=%d keys=%s firstcls=%s' % (k, len(inner), str(ik), first_cls))
+                                elif tn3 == 'list':
+                                    lines.append('   em[%s] list n=%d elemcls=%s' % (k, len(inner), ','.join(type(x).__name__ for x in inner[:4])))
+                                else:
+                                    lines.append('   em[%s] %s' % (k, tn3))
+                        else:
+                            lines.append('META entityMap type=%s' % type(em).__name__)
+                    except Exception:
+                        pass
+                    flush()
+                if (now - last_meta_t) > 0.25:   # 0.25s 刷新一次目标坐标，降低点击滞后
+                    last_meta_t = now
+                    # 3a) 场景实例属性是否新增（行走数据可能挂在后加的字段上）
+                    try:
+                        sid = id(sc)
+                        ks = set(sc.__dict__.keys())
+                        if _gw_seen.get('sid') != sid:
+                            _gw_seen['sid'] = sid
+                            _gw_seen['keys'] = ks
+                            # 换局后重新判定位置源（旧局锁定的字段/失败标记不能沿用）
+                            for _k9 in ('rppick', 'rpdead', 'rpcount', 'rpsig'):
+                                _gw_seen.pop(_k9, None)
+                            lines.append('SCENE id=%x cls=%s n_keys=%d' % (
+                                sid, type(sc).__name__, len(ks)))
+                            lines.append('ALLKEYS ' + ','.join(sorted(ks)))
+                            flush()
+                        elif ks != _gw_seen.get('keys'):
+                            prev = _gw_seen.get('keys') or set()
+                            lines.append('KEYS +%s -%s' % (sorted(ks - prev)[:12], sorted(prev - ks)[:12]))
+                            _gw_seen['keys'] = ks
+                            flush()
+                    except Exception:
+                        pass
+                    # 3a2) EffectGhostList：行走式神的显示列表，最可疑
+                    try:
+                        eg = getattr(sc, 'EffectGhostList', None)
+                        if type(eg) is list:
+                            neg = len(eg)
+                            if _gw_seen.get('eg') != neg:
+                                _gw_seen['eg'] = neg
+                                cls = ','.join(type(x).__name__ for x in eg[:6])
+                                lines.append('EFFECT n=%d elemcls=%s' % (neg, cls))
+                                if neg > 0:
+                                    e0 = eg[0]
+                                    d0 = getattr(e0, '__dict__', None)
+                                    lines.append('EFFECT[0] cls=%s' % type(e0).__name__)
+                                    if type(d0) is dict:
+                                        for kk in list(d0.keys())[:40]:
+                                            try:
+                                                v = d0[kk]
+                                                t2 = type(v).__name__
+                                                if t2 in SAFE:
+                                                    lines.append('   e.%s : %s = %s' % (kk, t2, str(v)[:60]))
+                                                else:
+                                                    lines.append('   e.%s : %s' % (kk, t2))
+                                            except Exception:
+                                                pass
+                                flush()
+                        elif _gw_seen.get('eg') != -1:
+                            _gw_seen['eg'] = -1
+                            lines.append('EFFECT absent type=%s' % type(eg).__name__)
+                            flush()
+                    except Exception:
+                        pass
+                    # 3a2b) REALPOS：直接从实体/显示对象读真实世界坐标。
+                    # 按出生时间×速度推算的位置会被减速、冰冻道具带偏，真实坐标不会。
+                    try:
+                        if not _gw_seen.get('rpdead'):
+                            _wk = getattr(sc, 'IsWalkStart', False)
+                            onlyk = _gw_seen.get('rppick')
+                            rs = _gw_pos_scan(sc, skip=('currentCamera', 'camera',
+                                                        'mainCamera', 'uiCamera'),
+                                              only=onlyk)
+                            if rs and not onlyk:
+                                # 锁定「元素带 heroId 且数量最多」的容器，之后只扫它
+                                best = None
+                                for a in rs:
+                                    if a[3] and a[3][0][0] >= 0:
+                                        if best is None or a[2] > best[2]:
+                                            best = a
+                                if best is not None:
+                                    _gw_seen['rppick'] = best[0]
+                                    lines.append('REALPOS PICK field=%s cls=%s n=%d' % (
+                                        best[0], best[1], best[2]))
+                                    flush()
+                                else:
+                                    # 只有真的在行走时才计数：押注界面本来就没有实体
+                                    if _wk:
+                                        c9 = _gw_seen.get('rpcount', 0) + 1
+                                        _gw_seen['rpcount'] = c9
+                                        if c9 >= 4:
+                                            # 没有容器带 heroId，读到的坐标无法关联优先级：
+                                            # 关掉本段，省掉每帧全属性扫描的开销
+                                            _gw_seen['rpdead'] = 1
+                                            lines.append('REALPOS DEAD 无字段带 heroId，回退时间推算')
+                                            flush()
+                            if not rs and _wk:
+                                # 场景一层容器里没有坐标：退到全堆找 Ghost/Model/Entity 对象。
+                                # 限流 4 秒、最多 5 次，避免拖慢游戏。
+                                if (now - _gw_seen.get('gp_t', 0.0)) > 4.0 \
+                                        and _gw_seen.get('gp_n', 0) < 5:
+                                    _gw_seen['gp_t'] = now
+                                    _gw_seen['gp_n'] = _gw_seen.get('gp_n', 0) + 1
+                                    gp = _gw_global_pos()
+                                    if gp:
+                                        lines.append('GPOS n=%d' % len(gp))
+                                        for tn7, hid7, p7 in gp[:12]:
+                                            lines.append('   G %s id=%d p=%s' % (tn7, hid7, p7))
+                                        flush()
+                                    else:
+                                        lines.append('GPOS 空（第 %d 次）'
+                                                     % _gw_seen.get('gp_n', 0))
+                                        flush()
+                            if rs:
+                                sig9 = '|'.join('%s:%s' % (a[0], a[1]) for a in rs)
+                                if _gw_seen.get('rpsig') != sig9:
+                                    _gw_seen['rpsig'] = sig9
+                                    lines.append('REALPOS src=%d' % len(rs))
+                                    for a in rs[:10]:
+                                        e0 = a[3][0] if a[3] else (-1, (0, 0, 0))
+                                        lines.append('   R %s cls=%s n=%d id=%d p=%s' % (
+                                            a[0], a[1], a[2], e0[0], e0[1]))
+                                    flush()
+                                # 主位置源：元素带 heroId 且数量最接近在场数的那个
+                                pick = None
+                                for a in rs:
+                                    if a[3] and a[3][0][0] >= 0:
+                                        pick = a
+                                        break
+                                if pick is None:
+                                    pick = rs[0]
+                                fp = os.path.join(os.path.dirname(out), 'gw_pos.txt')
+                                try:
+                                    fq = fp + '.tmp'
+                                    fwp = open(fq, 'w')
+                                    fwp.write('%s|%s|%d\n' % (pick[0], pick[1], pick[2]))
+                                    for eid, p in pick[3]:
+                                        fwp.write('%d|%.2f|%.2f|%.2f\n' % (
+                                            eid, p[0], p[1], p[2]))
+                                    fwp.close()
+                                    try:
+                                        os.remove(fp)
+                                    except Exception:
+                                        pass
+                                    os.rename(fq, fp)
+                                except Exception:
+                                    pass
+                    except Exception:
+                        pass
+                    # 3a3) 行走状态标量
+                    try:
+                        scal = {}
+                        for nm4 in ('AliveGhostNum', 'BornGhostNum', 'TotalBeanNum',
+                                    'IsWalkStart', 'GameOver', 'END_AMMO_OUT', 'END_TIME_OUT'):
+                            v = getattr(sc, nm4, None)
+                            if type(v) in (int, float, bool):
+                                scal[nm4] = v
+                        sig4 = str(sorted(scal.items()))
+                        if _gw_seen.get('scal') != sig4:
+                            _gw_seen['scal'] = sig4
+                            lines.append('STATE %s' % scal)
+                            flush()
+                    except Exception:
+                        pass
+                    # 3a4) 三张关键表 + 坐标标量：EffectGhostInfoList / FairGhostInfoList / ChoosenModelList
+                    for nm5 in ('EffectGhostInfoList', 'FairGhostInfoList', 'ChoosenModelList'):
+                        try:
+                            L = getattr(sc, nm5, None)
+                            if type(L) is not list:
+                                continue
+                            nl = len(L)
+                            k5 = 'L_' + nm5
+                            if _gw_seen.get(k5) == nl:
+                                continue
+                            _gw_seen[k5] = nl
+                            lines.append('%s n=%d' % (nm5, nl))
+                            if nl > 0 and nm5 == 'FairGhostInfoList' and nl <= 40:
+                                for ii in range(nl):
+                                    try:
+                                        lines.append('   F[%d] = %s' % (ii, str(L[ii])[:70]))
+                                    except Exception:
+                                        pass
+                            if nl > 0:
+                                e0 = L[0]
+                                cls0 = type(e0).__name__
+                                lines.append('   [0] cls=%s' % cls0)
+                                if type(e0) is dict:
+                                    for k in list(e0.keys())[:22]:
+                                        try:
+                                            v = e0[k]
+                                            if type(v) in SAFE:
+                                                lines.append('      %s = %s' % (k, str(v)[:70]))
+                                            else:
+                                                lines.append('      %s : %s' % (k, type(v).__name__))
+                                        except Exception:
+                                            pass
+                                elif cls0 in SAFE:
+                                    lines.append('      value=%s' % str(e0)[:90])
+                                else:
+                                    d5 = getattr(e0, '__dict__', None)
+                                    if type(d5) is dict:
+                                        for k in list(d5.keys())[:34]:
+                                            try:
+                                                v = d5[k]
+                                                if type(v) in SAFE:
+                                                    lines.append('      %s = %s' % (k, str(v)[:70]))
+                                                else:
+                                                    lines.append('      %s : %s' % (k, type(v).__name__))
+                                            except Exception:
+                                                pass
+                                # 前 6 个元素都打出来，便于判断含义
+                                for ii in range(1, min(nl, 6)):
+                                    try:
+                                        ei = L[ii]
+                                        if type(ei) in SAFE:
+                                            lines.append('   [%d] = %s' % (ii, str(ei)[:80]))
+                                        else:
+                                            lines.append('   [%d] cls=%s' % (ii, type(ei).__name__))
+                                    except Exception:
+                                        pass
+                            flush()
+                        except Exception:
+                            pass
+                    # 3a3b) 命中统计：hitCount 就是「是否砸中」的权威计数
+                    try:
+                        st2 = {}
+                        for nm7 in ('hitCount', 'luckyHitCount', 'throwCount', 'noHitBean',
+                                    'getAmmoCount', 'fakePlayerThrowNum', 'deltaTime', 'endTime'):
+                            v = getattr(sc, nm7, None)
+                            if type(v) in (int, float, bool):
+                                st2[nm7] = v
+                        sig8 = str(sorted(st2.items()))
+                        if _gw_seen.get('stats') != sig8:
+                            _gw_seen['stats'] = sig8
+                            lines.append('STATS %s' % st2)
+                            flush()
+                    except Exception:
+                        pass
+                    # 3a3b2) 行走中每 10 秒抓一帧，最多 5 帧，用于标定世界坐标→像素
+                    try:
+                        walk = getattr(sc, 'IsWalkStart', False)
+                        if walk:
+                            cnt = _gw_seen.get('shots', 0)
+                            last = _gw_seen.get('lastshot', 0.0)
+                            if cnt < 5 and (now - last) > 10.0:
+                                _gw_seen['shots'] = cnt + 1
+                                _gw_seen['lastshot'] = now
+                                sp = os.path.join(os.path.dirname(out), 'shot.flag')
+                                try:
+                                    open(sp, 'w').close()
+                                    lines.append('SHOT #%d born=%s alive=%s' % (
+                                        cnt + 1, getattr(sc, 'BornGhostNum', -1),
+                                        getattr(sc, 'AliveGhostNum', -1)))
+                                    flush()
+                                except Exception:
+                                    pass
+                    except Exception:
+                        pass
+                    # 3a3b3) 按出生序号算每只的精确世界坐标（幽灵按 born 顺序编号）
+                    try:
+                        bornN = getattr(sc, 'BornGhostNum', 0)
+                        if type(bornN) is int and bornN > 0:
+                            fg = getattr(sc, 'FairGhostInfoList', None)
+                            sv = _vecnum(getattr(sc, 'EffectGhostStartPos', None))
+                            ev = _vecnum(getattr(sc, 'EffectGhostEndPos', None))
+                            # 换局检测：born 计数回退说明上一局已结束。
+                            # 出生表必须清空重来，否则新局沿用上一局的时间戳，
+                            # 算出的存活秒数是几十秒、进度直接顶到 1，点击点会一直偏。
+                            if bornN < _gw_seen.get('bornlast', 0) - 2:
+                                _gw_born_t.clear()
+                                _gw_first_f1.clear()
+                                _gw_seen['bornlast'] = 0
+                                _gw_seen['psig'] = None
+                                _gw_seen['bh'] = []      # 出生节奏历史不能跨局用
+                                lines.append('BORN 新局重置 bornN=%d' % bornN)
+                                flush()
+                            # 出生时刻登记：必须放在 fg 之后，首次接入要用速度表反推
+                            if _gw_seen.get('bornlast', 0) == 0 and bornN > 1:
+                                # 首次接入（任务在行走中途才开始）：
+                                # 已在场的那批没有出生记录。按「在场数 + 单只走完全程时长」
+                                # 反推出场间隔，越靠后的序号出生越晚。
+                                # 否则它们会被当成同一刻出生，位置全挤在起点，永远砸不到。
+                                _avg = 0.025
+                                try:
+                                    _ss = [float(fg[i][1])
+                                           for i in range(1, min(bornN, 36) + 1)]
+                                    if _ss:
+                                        _avg = sum(_ss) / len(_ss)
+                                except Exception:
+                                    pass
+                                # 实测：式神从进入可观测区到走出左侧约 8 秒。
+                                # fi[1] 推出来是 40 秒（差 5 倍），绝对单位不可用，只留相对差异。
+                                _T = 8.0
+                                if not _gw_seen.get('T'):
+                                    _gw_seen['T'] = _T
+                                try:
+                                    _alive = int(getattr(sc, 'AliveGhostNum', bornN) or bornN)
+                                except Exception:
+                                    _alive = bornN
+                                _iv = _T / max(1, min(_alive, bornN))
+                                for k in range(1, bornN + 1):
+                                    _gw_born_t[k] = now - (bornN - k) * _iv
+                                _gw_seen['bornlast'] = bornN
+                                lines.append('BORN 首次接入 bornN=%d alive=%d T=%.1fs iv=%.2fs'
+                                             % (bornN, _alive, _T, _iv))
+                                flush()
+                            elif _gw_seen.get('bornlast') != bornN:
+                                # born 从 b 涨到 b+1 时，第 b+1 只出生
+                                prev = _gw_seen.get('bornlast', 0)
+                                if bornN > prev and (bornN - prev) <= 20:
+                                    for k in range(prev + 1, bornN + 1):
+                                        _gw_born_t.setdefault(k, now)
+                                _gw_seen['bornlast'] = bornN
+                            if type(fg) is list and isinstance(sv, tuple) and isinstance(ev, tuple):
+                                span = ev[0] - sv[0]
+                                # 自动标定「单只走完全程的秒数」。
+                                # fi[1] 的绝对单位不可靠（实测按它算要 40 秒才走完，
+                                # 而游戏里十几秒就到左边了），但它的相对差异是真的。
+                                # 用 出生间隔 × 同时在场数 反推真实全程时长：
+                                #   T = (Δt / ΔbornN) × AliveGhostNum
+                                # 这是在用游戏自己的节奏校准，不依赖任何配置。
+                                _avgspd = _gw_seen.get('avgspd', 0.025)
+                                try:
+                                    if not _gw_seen.get('avgspd'):
+                                        _ss2 = [float(fg[i][1])
+                                                for i in range(1, min(bornN, 36) + 1)]
+                                        if _ss2:
+                                            _avgspd = sum(_ss2) / len(_ss2)
+                                            _gw_seen['avgspd'] = _avgspd
+                                except Exception:
+                                    pass
+                                try:
+                                    _bh = _gw_seen.get('bh')
+                                    if type(_bh) is not list:
+                                        _bh = []
+                                        _gw_seen['bh'] = _bh
+                                    if not _bh or _bh[-1][1] != bornN:
+                                        _bh.append((now, bornN))
+                                        if len(_bh) > 60:
+                                            del _bh[:-60]
+                                    if len(_bh) >= 2:
+                                        _t0h, _b0h = _bh[0]
+                                        _t1h, _b1h = _bh[-1]
+                                        _dn = _b1h - _b0h
+                                        _dt = _t1h - _t0h
+                                        if _dn >= 3 and _dt > 1.0:
+                                            _iv2 = _dt / _dn
+                                            try:
+                                                _al2 = int(getattr(sc, 'AliveGhostNum', 0) or 0)
+                                            except Exception:
+                                                _al2 = 0
+                                            if _al2 > 0 and 0.1 < _iv2 < 20.0:
+                                                _Test = _iv2 * _al2
+                                                # 只接受落在合理区间的标定值，防止 Alive 抖动把 T 带偏
+                                                if 4.0 < _Test < 20.0:
+                                                    _prevT = _gw_seen.get('T', 0.0)
+                                                    if abs(_Test - _prevT) > 0.5:
+                                                        _gw_seen['T'] = _Test
+                                                        lines.append(
+                                                            'T 标定 %.1fs (iv=%.2f alive=%d)'
+                                                            % (_Test, _iv2, _al2))
+                                                        flush()
+                                except Exception:
+                                    pass
+                                _T = _gw_seen.get('T', 0.0)
+                                if _T < 4.0:
+                                    _T = 8.0
+                                out2 = []
+                                # 在场集合：EffectGhostInfoList 是「当前屏幕上真实存在的槽位」，
+                                # 在场集合仅用于日志核对：EffectGhostInfoList 实测只有 6 项，
+                                # 是「显示槽位」而不是全部在场者（BornGhostNum 可到 36），
+                                # 用它过滤会误杀，所以不做过滤。
+                                present_ids = None
+                                try:
+                                    _egi2 = getattr(sc, 'EffectGhostInfoList', None)
+                                    if type(_egi2) is list and len(_egi2) > 0:
+                                        present_ids = set()
+                                        for _x in _egi2:
+                                            try:
+                                                present_ids.add(int(fg[_x][0]))
+                                            except Exception:
+                                                pass
+                                except Exception:
+                                    present_ids = None
+                                if present_ids is not None:
+                                    _sigp = ','.join(str(x) for x in sorted(present_ids))
+                                    if _gw_seen.get('psig') != _sigp:
+                                        _gw_seen['psig'] = _sigp
+                                        lines.append('PRESENT %s' % _sigp)
+                                        flush()
+                                for k in range(1, bornN + 1):
+                                    t_k = _gw_born_t.get(k)
+                                    if t_k is None:
+                                        continue
+                                    hid = -1
+                                    spd = 0.025
+                                    try:
+                                        fi = fg[k]
+                                        hid = fi[0]
+                                        spd = float(fi[1])
+                                    except Exception:
+                                        pass
+                                    age = now - t_k
+                                    # 该浮点可能是「速度」也可能是「当前进度」：
+                                    # 同一序号上它若随时间增大，就是进度，直接用。
+                                    f1 = 0.0
+                                    try:
+                                        f1 = float(fi[1])
+                                    except Exception:
+                                        f1 = spd
+                                    first = _gw_first_f1.setdefault(k, f1)
+                                    if f1 > first + 0.02 or f1 > first * 1.15:
+                                        prog = f1
+                                    elif _T > 1.5:
+                                        # 用标定出的全程时长换算，个体快慢按速度比修正
+                                        prog = (age / _T) * (spd / max(1e-6, _avgspd))
+                                    else:
+                                        prog = age * spd
+                                    if prog >= 1.0:
+                                        continue      # 已走完离场
+                                    if prog < 0.0:
+                                        prog = 0.0
+                                    wx = sv[0] + span * prog
+                                    out2.append('%d/%d/%.1f/%.1f/%.4f/%.3f'
+                                                % (k, hid, age, wx, spd, prog))
+                                lines.append('POS ' + ' | '.join(out2))
+                                flush()
+                                # 供点击使用：id|进度|存活秒数
+                                # 只写在场的式子，砸中即消失，脚本侧据此停手
+                                try:
+                                    tp = os.path.join(os.path.dirname(out), 'gw_targets.txt')
+                                    tq = tp + '.tmp'
+                                    fwt = open(tq, 'w')
+                                    for item in out2:
+                                        f2 = item.split('/')
+                                        if len(f2) >= 6:
+                                            fwt.write('%s|%s|%s\n' % (f2[1], f2[5], f2[2]))
+                                    fwt.close()
+                                    try:
+                                        os.remove(tp)
+                                    except Exception:
+                                        pass
+                                    os.rename(tq, tp)   # 原子替换，避免脚本读到半截文件
+                                except Exception:
+                                    pass
+                    except Exception:
+                        pass
+                    # 3a3c) 逐只换算世界坐标：x = start + (end-start) * (已走时间 * 速度)
+                    try:
+                        egi = getattr(sc, 'EffectGhostInfoList', None)
+                        if type(egi) is list and len(egi) > 0:
+                            sv = _vecnum(getattr(sc, 'EffectGhostStartPos', None))
+                            ev = _vecnum(getattr(sc, 'EffectGhostEndPos', None))
+                            if isinstance(sv, tuple) and isinstance(ev, tuple):
+                                # 按「槽位+序号」记录出生：槽位复用换人时才能拿到真实年龄
+                                for slot, idx in enumerate(egi):
+                                    if (slot, idx) not in _gw_birth:
+                                        _gw_birth[(slot, idx)] = now
+                                parts = []
+                                for slot, idx in enumerate(egi):
+                                    age = now - _gw_birth.get((slot, idx), now)
+                                    hid = -1
+                                    spd = 0.025
+                                    try:
+                                        fi = sc.FairGhostInfoList[idx]
+                                        hid = fi[0]
+                                        spd = float(fi[1])
+                                    except Exception:
+                                        pass
+                                    prog = age * spd
+                                    if prog > 1.0:
+                                        prog = 1.0
+                                    wx = sv[0] + (ev[0] - sv[0]) * prog
+                                    wy = sv[1] + (ev[1] - sv[1]) * prog
+                                    parts.append('s%d:%d/%d/%.1fs/%.3f/(%.1f,%.1f)' % (slot, idx, hid, age, prog, wx, wy))
+                                lines.append('WALK ' + ' | '.join(parts))
+                                flush()
+                    except Exception:
+                        pass
+                    # 3a3d) 相机类型与方法：找世界坐标→屏幕坐标的接口
+                    if not _gw_seen.get('camdump'):
+                        _gw_seen['camdump'] = 1
+                        try:
+                            cam = getattr(sc, 'currentCamera', None)
+                            cd = getattr(type(cam), '__dict__', None)
+                            mm = []
+                            if type(cd) is dict:
+                                mm = [k for k in cd.keys()
+                                      if any(t in k.lower() for t in
+                                             ('screen', 'world', 'project', 'pos', 'convert', 'ray', 'view'))]
+                            lines.append('CAM cls=%s methods=%s' % (
+                                type(cam).__name__, ','.join(mm)[:400]))
+                            flush()
+                        except Exception:
+                            pass
+                    # 3a4b) 所有非空容器：找存放 model 节点的字段
+                    try:
+                        attrs = []
+                        for k in sorted(sc.__dict__.keys()):
+                            try:
+                                v = sc.__dict__[k]
+                            except Exception:
+                                continue
+                            tv = type(v)
+                            if tv is dict or tv is list:
+                                n = len(v)
+                                if n > 0:
+                                    try:
+                                        f = v[list(v.keys())[0]] if tv is dict else v[0]
+                                        fc = type(f).__name__
+                                    except Exception:
+                                        fc = '?'
+                                    attrs.append('%s:%s:%d:%s' % (k, tv.__name__, n, fc))
+                        sig6 = '|'.join(attrs)
+                        if _gw_seen.get('attrs') != sig6:
+                            _gw_seen['attrs'] = sig6
+                            lines.append('ATTRS n=%d' % len(attrs))
+                            for a in attrs[:45]:
+                                lines.append('   A ' + a)
+                            flush()
+                    except Exception:
+                        pass
+                    # 3a5) 坐标/方向标量：变化就记，每轮最多 8 次
+                    try:
+                        pd = []
+                        for nm6 in ('EffectGhostStartPos', 'EffectGhostEndPos', 'EffectGhostMoveDir',
+                                    'CameraWalkPos', 'CameraGamblePos', 'FairMoveDir'):
+                            v = getattr(sc, nm6, None)
+                            if v is None:
+                                continue
+                            nv = _vecnum(v)
+                            pd.append('%s=%s' % (nm6, str(nv) if nv is not None else type(v).__name__))
+                        if pd:
+                            sig7 = ' | '.join(pd)
+                            if _gw_seen.get('possig') != sig7 and posn < 8:
+                                posn += 1
+                                _gw_seen['possig'] = sig7
+                                lines.append('POSV ' + sig7)
+                                flush()
+                    except Exception:
+                        pass
+                    # 3b) 原生场景子节点数量与名字（式神可能是纯 model 节点）
+                    try:
+                        ch = sc._scene.getChildren()
+                        nch = len(ch)
+                        if _gw_seen.get('child') != nch:
+                            _gw_seen['child'] = nch
+                            nm2 = []
+                            for c in ch[:14]:
+                                try:
+                                    nm2.append(c.getName())
+                                except Exception:
+                                    nm2.append('?')
+                            lines.append('CHILD n=%d names=%s' % (nch, nm2))
+                            flush()
+                    except Exception as e:
+                        if _gw_seen.get('child') is None:
+                            _gw_seen['child'] = -1
+                            lines.append('CHILD err %s' % str(e)[:80])
+                            flush()
+                    # 3c) 单例 game 与 gameState
+                    try:
+                        if _gw_sing is not None:
+                            gs = getattr(_gw_sing, 'gameState', -1)
+                            g = getattr(_gw_sing, 'game', None)
+                            gn = len(g) if type(g) is dict else -1
+                            if _gw_seen.get('gs') != (gs, gn):
+                                _gw_seen['gs'] = (gs, gn)
+                                lines.append('SING gs=%s game_n=%s' % (gs, gn))
+                                if type(g) is dict and gn > 0:
+                                    lines.append('   game keys=%s' % str(list(g.keys())[:24]))
+                                    for k in list(g.keys())[:12]:
+                                        try:
+                                            lines.append('   game[%s] : %s' % (k, type(g[k]).__name__))
+                                        except Exception:
+                                            pass
+                                flush()
+                    except Exception:
+                        pass
+                cnt = {}
+                for nm in ('monsterEntities', 'heroEntities', 'npcEntities', 'entities'):
+                    v = getattr(sc, nm, None)
+                    if type(v) is dict:
+                        cnt[nm] = len(v)
+                tot = sum(cnt.values())
+                if tot != best:
+                    best = tot
+                    lines.append('t=%.1f total=%d %s' % (now - t0, tot, cnt))
+                    flush()
+                if tot > 0 and not dumped:
+                    dumped = True
+                    try:
+                        open(marker, 'w').close()
+                    except Exception:
+                        pass
+                    for nm in ('monsterEntities', 'heroEntities', 'entities'):
+                        d = getattr(sc, nm, None)
+                        if type(d) is dict and len(d) > 0:
+                            ks = list(d.keys())
+                            lines.append('CONTAINER %s n=%d keys=%s' % (nm, len(ks), str(ks[:8])))
+                            ent = d[ks[0]]
+                            lines.append('ENTITY cls=%s' % type(ent).__name__)
+                            dd = getattr(ent, '__dict__', None)
+                            if type(dd) is dict:
+                                for kk in list(dd.keys())[:70]:
+                                    try:
+                                        v = dd[kk]
+                                        tn2 = type(v).__name__
+                                        if tn2 in SAFE:
+                                            lines.append('   %s : %s = %s' % (kk, tn2, str(v)[:70]))
+                                        else:
+                                            lines.append('   %s : %s' % (kk, tn2))
+                                    except Exception:
+                                        pass
+                            cd = getattr(type(ent), '__dict__', None)
+                            if type(cd) is dict:
+                                cf = [k for k in cd.keys() if not k.startswith('__')]
+                                lines.append('cls_fields=' + ','.join(cf)[:900])
+                                mm = [m for m in cf if any(t2 in m.lower() for t2 in
+                                      ('pos', 'screen', 'world', 'hit', 'catch', 'state',
+                                       'click', 'size', 'node', 'move'))]
+                                lines.append('cls_methods=' + ','.join(mm)[:500])
+                            break
+                    try:
+                        em = getattr(sc, 'entityMap', None)
+                        if type(em) is dict and len(em) > 0:
+                            k0 = list(em.keys())[0]
+                            inner = em[k0]
+                            lines.append('entityMap n=%d keys=%s' % (len(em), str(list(em.keys())[:6])))
+                            if type(inner) is dict:
+                                lines.append('entityMap[%s] keys=%s' % (k0, str(list(inner.keys())[:24])))
+                            elif type(inner) is list:
+                                lines.append('entityMap[%s] list n=%d elemcls=%s' % (
+                                    k0, len(inner), ','.join(type(x).__name__ for x in inner[:6])))
+                    except Exception:
+                        pass
+                    for nm in ('ChooseGhostList', 'ResultGhostList', 'RewardList'):
+                        try:
+                            v = getattr(sc, nm, None)
+                            if type(v) is list:
+                                lines.append('LIST %s n=%d elemcls=%s' % (
+                                    nm, len(v), ','.join(type(x).__name__ for x in v[:6])))
+                        except Exception:
+                            pass
+                    flush()
+                for nm in ('ResultGhostList', 'RewardList'):
+                    try:
+                        v = getattr(sc, nm, None)
+                        if type(v) is list:
+                            cur = len(v)
+                            if seen.get(nm, -1) != cur:
+                                seen[nm] = cur
+                                lines.append('t=%.1f %s n=%d' % (now - t0, nm, cur))
+                                flush()
+                    except Exception:
+                        pass
+                if (now - last_state) > 1.0:
+                    last_state = now
+                    try:
+                        if _gw is not None:
+                            _gw_poll(state)
+                    except Exception:
+                        pass
+                    # 行走状态落盘，供脚本侧读取：walk|born|alive|hit|throw|bean|slots
+                    try:
+                        stp = os.path.join(os.path.dirname(out), 'gw_stats.txt')
+                        fhw = open(stp, 'w')
+                        # 奖励列表才是「砸中/收服」的权威来源：hitCount 实测不涨，
+                        # 但碎片确实入账，所以把 rewardHeroList 一并写出去。
+                        rw = []
+                        try:
+                            src2 = _gw_sing if _gw_sing is not None else sc
+                            rw = list(getattr(src2, 'rewardHeroList', []) or [])
+                        except Exception:
+                            rw = []
+                        fhw.write('%d|%d|%d|%d|%d|%d|%d|%d|%s' % (
+                            1 if getattr(sc, 'IsWalkStart', False) else 0,
+                            int(getattr(sc, 'BornGhostNum', 0) or 0),
+                            int(getattr(sc, 'AliveGhostNum', 0) or 0),
+                            int(getattr(sc, 'hitCount', 0) or 0),
+                            int(getattr(sc, 'throwCount', 0) or 0),
+                            int(getattr(sc, 'TotalBeanNum', 0) or 0),
+                            len(getattr(sc, 'EffectGhostInfoList', []) or []),
+                            len(rw),
+                            ','.join(str(x) for x in rw[:12])))
+                        fhw.close()
+                    except Exception:
+                        pass
+        except Exception:
+            lines.append('loop err %.1f %s' % (now - t0, traceback.format_exc()[:200]))
+            flush()
+        time.sleep(0.2)
+    lines.append('auto end %.1f' % (time.time() - t0))
+    flush()
+    return 'ok'
+
+
+def _gw_cam(path):
+    """摸清相机/模型的取坐标接口：有 worldToScreen 就能把世界坐标换成屏幕点。"""
+    import traceback
+    lines = []
+    try:
+        sc = _gw
+        if sc is None:
+            _gw_find()
+            sc = _gw
+        if sc is None:
+            lines.append('NO SCENE')
+        else:
+            cam = getattr(sc, 'currentCamera', None)
+            lines.append('cam cls=%s' % type(cam).__name__)
+            cd = getattr(type(cam), '__dict__', None)
+            if type(cd) is dict:
+                keys = [k for k in cd.keys() if not k.startswith('_')]
+                lines.append('cam attrs=' + ','.join(keys)[:700])
+            dd = getattr(cam, '__dict__', None)
+            if type(dd) is dict:
+                for k in list(dd.keys())[:30]:
+                    try:
+                        v = dd[k]; t = type(v).__name__
+                        val = str(v)[:50] if t in ('int', 'float', 'bool', 'str', 'tuple', 'list', 'NoneType') else ''
+                        lines.append('   cam.%s : %s %s' % (k, t, val))
+                    except Exception:
+                        pass
+            for f in ('worldToScreen', 'convertToScreen', 'getScreenPos', 'project', 'world_to_screen'):
+                if hasattr(cam, f):
+                    lines.append('CAM_HAS ' + f)
+            for nm in ('sanOwnerModel', 'PlayerModel', 'FakePlayer0', 'FakePlayer1'):
+                m = getattr(sc, nm, None)
+                if m is None:
+                    continue
+                lines.append('%s cls=%s' % (nm, type(m).__name__))
+                mc = getattr(type(m), '__dict__', None)
+                if type(mc) is dict:
+                    keys = [k for k in mc.keys() if not k.startswith('_')]
+                    lines.append('   attrs=' + ','.join(keys)[:500])
+                for f in ('getWorldPosition', 'getPosition', 'getScreenPosition', 'worldPosition', 'position', 'getNode'):
+                    if hasattr(m, f):
+                        lines.append('   HAS ' + f)
+    except Exception:
+        lines.append(traceback.format_exc())
+    try:
+        fh = open(path, 'w')
+        fh.write('\n'.join(lines))
+        fh.close()
+    except Exception:
+        pass
+    return 'ok'
+
+def _gw_probe(path):
+    # 手动触发（gw_probe.bat）：直接复用 _gw_auto 采 8 秒，
+    # 走路中双击即可，避免单点采样刚好错过实体生成。
+    import os
+    d = os.path.dirname(path)
+    return _gw_auto(path, os.path.join(d, 'gw_state.txt'), 8,
+                    os.path.join(d, 'stop_watch.flag'))
+
 )PY";
 
     const int st = gilEnsure ? gilEnsure() : 0;
-    run(kBridge);
+    const int rc = run(kBridge);
+    if (rc != 0 && errClear) errClear();
     if (gilRelease && st) gilRelease(st);
-    Log(L"Python: 名单桥已装载，状态文件 %hs", g_gwStatePath.c_str());
+    Log(L"Python: 名单桥装载 rc=%d，状态文件 %hs", rc, g_gwStatePath.c_str());
 }
 
-// 读状态文件并填充共享内存帧；返回是否有有效名单
+// 读状态文件并填充共享内存帧；返回名单条数
 static uint32_t FillGhostFrame(Dx11EntityShared& frame)
 {
     if (g_gwStatePath.empty()) return 0;
@@ -729,7 +1755,6 @@ static uint32_t FillGhostFrame(Dx11EntityShared& frame)
     const char* ghostCsv = p4 + 1;
     const char* fairCsv = p5 + 1;
 
-    // 以 FairGhostList 为准逐条写入；x=序号，y=1 表示当前行走中
     uint32_t n2 = 0;
     const char* cur = fairCsv;
     while (*cur && n2 < kEntityCapacity) {
@@ -739,7 +1764,7 @@ static uint32_t FillGhostFrame(Dx11EntityShared& frame)
         cur = (*end == ',') ? end + 1 : end;
 
         auto& e = frame.entities[n2];
-        e.addr = static_cast<uint64_t>(id) | (static_cast<uint64_t>(n2) << 32);  // 每条唯一，避免上层按 addr 去重折叠
+        e.addr = static_cast<uint64_t>(id) | (static_cast<uint64_t>(n2) << 32);
         e.x = static_cast<float>(n2);
         e.y = 0.0f;
         e.vx = 0.0f;
@@ -749,7 +1774,6 @@ static uint32_t FillGhostFrame(Dx11EntityShared& frame)
         ++n2;
     }
 
-    // 3 选 1 候选（押注阶段 = GhostList）
     uint32_t oc = 0;
     const char* g = ghostCsv;
     while (*g && oc < 4) {
@@ -760,6 +1784,16 @@ static uint32_t FillGhostFrame(Dx11EntityShared& frame)
         g = (*ge == ',') ? ge + 1 : ge;
     }
     for (uint32_t k = oc; k < 4; ++k) frame.optionIds[k] = 0;
+
+    static bool s_hadData = false;
+    if (n2 > 0 && !s_hadData) {
+        s_hadData = true;
+        Log(L"百鬼名单: 已锁定场景，%u 只 / 豆子 %d / 候选 %u", n2, bean, oc);
+    } else if (n2 == 0 && s_hadData) {
+        // 离开押注面板后 GambleScene 被回收属正常（行走阶段本就没有名单），
+        // 不再打误导性的「场景数据消失」，只在重新锁定时提示。
+        s_hadData = false;
+    }
 
     frame.entityCount = n2;
     frame.trackTotal = static_cast<uint32_t>(count);
@@ -914,6 +1948,55 @@ static DWORD WINAPI EntityScanWorkerThread(LPVOID) {
             memcpy(g_entitySharedView, &frame, sizeof(frame));
         }
 
+        // 注入 6 秒后摸一次相机/模型的取坐标接口（一次性）
+        if (passCount == 6 && pyprobe::g_gwStatePath.empty() == false) {
+            HMODULE exe2 = GetModuleHandleW(nullptr);
+            auto run2 = reinterpret_cast<int (*)(const char*)>(
+                GetProcAddress(exe2, "PyRun_SimpleString"));
+            auto ge2 = reinterpret_cast<int (*)(void)>(GetProcAddress(exe2, "PyGILState_Ensure"));
+            auto gr2 = reinterpret_cast<void (*)(int)>(GetProcAddress(exe2, "PyGILState_Release"));
+            if (run2) {
+                const std::string camPath =
+                    pyprobe::ModuleFilePath(g_hModule, "pyprobe_out.txt");
+                char cmd2[512];
+                snprintf(cmd2, sizeof(cmd2), "_gw_cam(r\"%s\")", camPath.c_str());
+                const int st2 = ge2 ? ge2() : 0;
+                run2(cmd2);
+                if (gr2 && st2) gr2(st2);
+            }
+        }
+
+        // 采样线程识别到行走开始后会写 shot.flag，这里执行一次真实截图
+        {
+            static const std::string shotFlag = pyprobe::ModuleFilePath(g_hModule, "shot.flag");
+            if (GetFileAttributesA(shotFlag.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                DeleteFileA(shotFlag.c_str());
+                static int shotSeq = 0;
+                ++shotSeq;
+                wchar_t name[64] = { 0 };
+                swprintf(name, 64, L"walk_%d.png", shotSeq);
+                const std::wstring png = pyprobe::ModuleFilePathW(g_hModule, name);
+                const DWORD r = ::CaptureFrame(png.c_str());
+                Log(L"自动截图: %ls 结果=%lu", png.c_str(), r);
+
+                // 运动检测需要「相隔约 1.2 秒的两帧」：背景抵消，只剩移动的式神
+                const std::wstring f1 = pyprobe::ModuleFilePathW(g_hModule, L"fast_1.png");
+                const std::wstring f2 = pyprobe::ModuleFilePathW(g_hModule, L"fast_2.png");
+                const DWORD r1 = ::CaptureFrame(f1.c_str());
+                Sleep(1200);
+                const DWORD r2 = ::CaptureFrame(f2.c_str());
+                Log(L"快速双帧: fast_1=%lu fast_2=%lu", r1, r2);
+            }
+        }
+
+        // 注入 3 秒后启动连续采样线程（约 5 分钟），覆盖整个行走回合
+        if (passCount == 3 && !pyprobe::g_gwStatePath.empty()) {
+            if (HANDLE h = CreateThread(nullptr, 0, pyprobe::GwWatchWorker, nullptr, 0, nullptr)) {
+                pyprobe::g_gwWatchThread = h;   // 不立即关闭：停止时要等它退出
+                Log(L"Python: 连续采样线程已启动（0.2s/帧，最长 300s）");
+            }
+        }
+
         // 重探针改为「看到标志文件才跑一次」，避免频繁占用 GIL 拖死游戏
         {
             static const std::string flag = pyprobe::ProbeFlagPath(g_hModule);
@@ -1011,6 +2094,19 @@ extern "C" __declspec(dllexport) DWORD StopHookAndCleanup() {
     }
 
     Log(L"StopHookAndCleanup 被调用 - 开始清理过程");
+
+    // 0) 先让连续采样线程退出：_gw_auto 每 0.2s 检查一次 stop_watch.flag，
+    //    不先停掉它就在别的线程里卸载 DLL 会直接崩。
+    if (pyprobe::g_gwWatchThread) {
+        const std::string stop = pyprobe::ModuleFilePath(g_hModule, "stop_watch.flag");
+        FILE* fp = fopen(stop.c_str(), "wb");
+        if (fp) fclose(fp);
+        if (WaitForSingleObject(pyprobe::g_gwWatchThread, 4000) != WAIT_OBJECT_0) {
+            Log(L"等待连续采样线程退出超时（继续清理）");
+        }
+        CloseHandle(pyprobe::g_gwWatchThread);
+        pyprobe::g_gwWatchThread = nullptr;
+    }
 
     // 1) 先置停止标志：hkPresent 此后透传原始 Present，InitThread 若尚未
     //    安装钩子则直接跳过。必须发生在任何等待之前，与 hkPresent 中
