@@ -624,6 +624,7 @@ _gw_sing = None
 _gw_birth = {}
 _gw_born_t = {}
 _gw_first_f1 = {}   # 记录每个序号首次看到的浮点，用于判断它是速度还是进度
+_gw_eff_born = {}   # 每个序号的出生「有效时间」：减速时有效时间走得慢
 def _gw_find():
     global _gw
     best = None
@@ -842,6 +843,532 @@ def _gw_global_pos(limit=30):
     return out
 
 
+def _gw_dirscan(obj, tags):
+    """按关键词扫 dir(obj) 暴露的属性。
+    场景对象的 __dict__ 只有 59 项（不含道具/进度），但 C++ 侧还暴露了大量
+    getter —— 这些只出现在 dir() 里，__dict__ 差分永远看不到。"""
+    out = []
+    try:
+        names = dir(obj)
+    except Exception:
+        return out
+    CALLABLE = ('method', 'builtin_function_or_method', 'function', 'property',
+                'wrapper_descriptor', 'getset_descriptor', 'method_descriptor',
+                'cython_function_or_method', 'classmethod', 'staticmethod')
+    for k in names:
+        lk = k.lower()
+        if not any(t in lk for t in tags):
+            continue
+        try:
+            v = getattr(obj, k)
+        except Exception:
+            out.append('%s=<读取失败>' % k)
+            continue
+        tv = type(v).__name__
+        if tv in CALLABLE:
+            out.append('%s()' % k)
+            continue
+        try:
+            s = str(v)[:200]
+        except Exception:
+            s = '?'
+        out.append('%s(%s)=%s' % (k, tv, s))
+    return out
+
+
+def _gw_itemscan(sc, sing):
+    """找道具对象：名字或属性含 item/prop/gift/bonus/tool/drop 的都列出来。
+    道具从右往左匀速移动、还带上下浮动，所以它一定是个带坐标的节点。"""
+    out = []
+    KEY = ('item', 'prop', 'gift', 'bonus', 'tool', 'drop', 'award', 'coin')
+    for root, tag in ((sc, 'S'), (sing, 'G')):
+        if root is None:
+            continue
+        try:
+            names = dir(root)
+        except Exception:
+            continue
+        for n in names:
+            ln = n.lower()
+            if not any(k in ln for k in KEY):
+                continue
+            try:
+                v = getattr(root, n)
+            except Exception:
+                out.append('%s.%s=<读取失败>' % (tag, n))
+                continue
+            tv = type(v).__name__
+            if tv in ('list', 'tuple'):
+                try:
+                    cnt = len(v)
+                except Exception:
+                    cnt = -1
+                head = ''
+                if cnt > 0:
+                    try:
+                        e0 = v[0]
+                        if type(e0) in (int, float, bool, str):
+                            head = 'elem=%s %s' % (type(e0).__name__, str(e0)[:40])
+                        else:
+                            head = 'elemcls=%s pos=%s id=%d' % (
+                                type(e0).__name__, _gw_elem_pos(e0), _gw_elem_id(e0))
+                    except Exception:
+                        pass
+                out.append('%s.%s list n=%d %s' % (tag, n, cnt, head))
+            elif tv == 'dict':
+                try:
+                    cnt = len(v)
+                except Exception:
+                    cnt = -1
+                head = ''
+                if cnt > 0:
+                    try:
+                        k0 = list(v.keys())[0]
+                        head = 'first k=%s v=%s' % (str(k0)[:30], str(v[k0])[:80])
+                    except Exception:
+                        pass
+                out.append('%s.%s dict n=%d %s' % (tag, n, cnt, head))
+            elif tv not in ('method', 'builtin_function_or_method', 'function',
+                            'property', 'getset_descriptor', 'wrapper_descriptor'):
+                out.append('%s.%s(%s)=%s' % (tag, n, tv, str(v)[:80]))
+    return out
+
+
+def _gw_movers(max_objs=500, top=20):
+    """全堆找「同一类有多个实例、且各自带坐标」的对象组。
+    道具是从右往左移动的节点，一定属于这类：同类多个、坐标各不相同、
+    随时间 x 递减 y 抖动。式神同理，所以这也能顺带验证有没有真实坐标。"""
+    import gc
+    KEY = ('item', 'prop', 'gift', 'bonus', 'tool', 'drop', 'award', 'coin',
+           'buff', 'effect', 'node', 'sprite', 'ghost', 'model', 'icon')
+    groups = {}
+    total = 0
+    for o in gc.get_objects():
+        try:
+            tn = type(o).__name__
+        except Exception:
+            continue
+        if not any(k in tn.lower() for k in KEY):
+            continue
+        p = _gw_elem_pos(o)
+        if p is None:
+            continue
+        groups.setdefault(tn, []).append((_gw_elem_id(o), p))
+        total += 1
+        if total >= max_objs:
+            break
+    out = []
+    for tn, lst in sorted(groups.items(), key=lambda x: -len(x[1])):
+        out.append('%s n=%d %s' % (tn, len(lst), str(lst[:4])[:220]))
+    return out[:top]
+
+
+def _gw_nodes(ytop=520, limit=40):
+    """找上半个屏幕里带坐标的 Node —— 道具就飘在这条带上（式神在下半部）。
+    返回 [(x, y, 名字线索), ...]，按 x 从大到小（右侧先出现）。"""
+    import gc
+    out = []
+    objs = []
+    for o in gc.get_objects():
+        try:
+            tn = type(o).__name__
+        except Exception:
+            continue
+        if tn not in ('Node', 'Sprite', 'Widget', 'Layer'):
+            continue
+        p = _gw_elem_pos(o)
+        if p is None:
+            continue
+        try:
+            x = float(p[0])
+            y = float(p[1])
+        except Exception:
+            continue
+        if not (1.0 < x < 4000.0 and 1.0 < y < float(ytop)):
+            continue
+        nm = ''
+        for k in ('name', '_name', 'getName', 'modelName', 'resName', 'fileName'):
+            try:
+                v = getattr(o, k, None)
+                if callable(v):
+                    v = v()
+                if v:
+                    nm = str(v)[:40]
+                    break
+            except Exception:
+                pass
+        out.append((x, y, nm))
+        objs.append(o)
+        if len(out) >= limit:
+            break
+    # 道具只能靠位置认、__dict__ 又是空的：必须从 C++ 暴露的接口摸。
+    # 依次看 完整方法名 / 子节点 / 父节点 / userData-tag，类型标识一般在其中之一。
+    if objs and not _gw_seen.get('nodedump'):
+        _gw_seen['nodedump'] = 1
+        try:
+            o0 = objs[0]
+            _gw_seen['ndump'] = ['NDIR cls=%s' % type(o0).__name__,
+                                 '   M ' + ','.join(sorted(dir(o0)))[:1800]]
+            # 子节点：贴图名通常在 children 上
+            for mn in ('getChildren', 'children', 'getChilds', 'getChildByName'):
+                try:
+                    v = getattr(o0, mn, None)
+                    if v is None:
+                        continue
+                    ch = v() if callable(v) else v
+                    if ch is None:
+                        continue
+                    try:
+                        cnt = len(ch)
+                    except Exception:
+                        cnt = -1
+                    _gw_seen['ndump'].append('   CH %s n=%s' % (mn, cnt))
+                    _lst = list(ch)[:10] if cnt != -1 else []
+                    for c in _lst:
+                        nm = ''
+                        for k in ('name', '_name', 'getName', 'getSpriteFrameName',
+                                  'textureName', 'resName', 'fileName'):
+                            try:
+                                vv = getattr(c, k, None)
+                                if callable(vv):
+                                    vv = vv()
+                                if vv:
+                                    nm = str(vv)[:40]
+                                    break
+                            except Exception:
+                                pass
+                        _gw_seen['ndump'].append('      C cls=%s name=%s'
+                                                 % (type(c).__name__, nm))
+                except Exception:
+                    pass
+            # 父节点：道具层可能按类型分节点
+            for mn in ('getParent', 'parent', '_parent', 'getRootNode'):
+                try:
+                    v = getattr(o0, mn, None)
+                    if v is None:
+                        continue
+                    p = v() if callable(v) else v
+                    if p is None:
+                        continue
+                    nm = ''
+                    for k in ('name', '_name', 'getName'):
+                        try:
+                            vv = getattr(p, k, None)
+                            if callable(vv):
+                                vv = vv()
+                            if vv:
+                                nm = str(vv)[:40]
+                                break
+                        except Exception:
+                            pass
+                    _gw_seen['ndump'].append('   PA %s cls=%s name=%s'
+                                             % (mn, type(p).__name__, nm))
+                except Exception:
+                    pass
+            # userData / tag / 各种 id
+            for mn in ('getUserData', 'userData', 'getTag', 'tag', '_tag',
+                       'getId', 'getItemId', 'getItemType', 'getType',
+                       'getIndex', 'getLocalZOrder', 'getOpacity'):
+                try:
+                    v = getattr(o0, mn, None)
+                    if v is None:
+                        continue
+                    if callable(v):
+                        v = v()
+                    if v is not None:
+                        _gw_seen['ndump'].append('   UD %s=%s' % (mn, str(v)[:120]))
+                except Exception:
+                    pass
+            # 从抓到的节点爬到根，递归打印节点树：道具层叫什么一眼能看到
+            try:
+                _rt = o0
+                for _ in range(30):
+                    _pp = _rt.getParent() if hasattr(_rt, 'getParent') else None
+                    if _pp is None:
+                        break
+                    _rt = _pp
+                _tree = _gw_tree(_rt, 4, 140)
+                _gw_seen['ndump'].append('TREE root=%s n=%d'
+                                         % (type(_rt).__name__, len(_tree)))
+                for _tl in _tree:
+                    _gw_seen['ndump'].append('   T ' + _tl)
+            except Exception:
+                pass
+            # 全堆 Node 名字统计：有没有 item/drop/fly 这类层一目了然
+            try:
+                import gc as _gc11
+                _nm11 = {}
+                for _o11 in _gc11.get_objects():
+                    if type(_o11).__name__ != 'Node':
+                        continue
+                    try:
+                        _v11 = _o11.getName()
+                    except Exception:
+                        continue
+                    if not _v11:
+                        continue
+                    _nm11[_v11] = _nm11.get(_v11, 0) + 1
+                _top11 = sorted(_nm11.items(), key=lambda x: -x[1])[:40]
+                _gw_seen['ndump'].append('NODENAMES n=%d' % len(_nm11))
+                for _k11, _c11 in _top11:
+                    _gw_seen['ndump'].append('   NM %s x%d' % (str(_k11)[:40], _c11))
+            except Exception:
+                pass
+        except Exception:
+            pass
+    out.sort(key=lambda t: -t[0])
+    return out
+
+
+def _gw_subtree(o, depth=3, maxnodes=50):
+    """递归打印节点子树，尽量把贴图名挖出来。
+    道具图标是 Buff0Panel 这类容器，类型藏在更深一层 Image 的 fileName 上。"""
+    out = []
+    q = [(o, 0)]
+    while q and len(out) < maxnodes:
+        n, d = q.pop(0)
+        try:
+            cls = type(n).__name__
+        except Exception:
+            cls = '?'
+        nm = ''
+        try:
+            v = getattr(n, 'getName', None)
+            if v is not None:
+                v = v() if callable(v) else v
+                if v:
+                    nm = str(v)[:30]
+        except Exception:
+            pass
+        fn = ''
+        for k in ('getFileName', 'getSpriteFrameName', 'getTextureName',
+                  'getResourceName', 'getImageName'):
+            try:
+                v = getattr(n, k, None)
+                if v is None:
+                    continue
+                v = v() if callable(v) else v
+                if v:
+                    fn = str(v)[:45]
+                    break
+            except Exception:
+                pass
+        out.append('%s%s %s file=%s' % ('  ' * d, cls, nm, fn))
+        if d < depth:
+            try:
+                for c in list(n.getChildren()):
+                    q.append((c, d + 1))
+            except Exception:
+                pass
+    return out
+
+
+def _gw_floaters(ytop=520, maxnodes=500, dump=False):
+    """道具靠运动特征认：上半屏、y 上下浮动、x 往左走。
+    式神 y 固定在下半屏、UI 面板也不动，所以「y 有没有变化」是最干净的分界。
+    用 getNodeGID 做稳定 key，累计每帧的 y 位移，超过阈值就是飞行物。"""
+    import gc
+    import time
+    now = time.time()
+    track = _gw_seen.get('ftrack')
+    if type(track) is not dict:
+        track = {}
+        _gw_seen['ftrack'] = track
+    scanned = 0
+    first = None
+    _tbudget = now + 0.15          # 时间预算：超了就先收，别把游戏拖卡
+    for o in gc.get_objects():
+        if time.time() > _tbudget:
+            break
+        try:
+            if type(o).__name__ != 'Node':
+                continue
+        except Exception:
+            continue
+        p = _gw_elem_pos(o)
+        if p is None:
+            continue
+        try:
+            x = float(p[0])
+            y = float(p[1])
+        except Exception:
+            continue
+        if not (0.0 < y < float(ytop) and 0.0 < x < 4000.0):
+            continue
+        try:
+            gid = int(o.getNodeGID())
+        except Exception:
+            gid = id(o) & 0xFFFFFF
+        st = track.get(gid)
+        if st is None:
+            track[gid] = [x, y, now, 0.0, o]
+        else:
+            st[3] += abs(y - st[1])
+            st[0] = x
+            st[1] = y
+            st[2] = now
+            st[4] = o
+        scanned += 1
+        if scanned >= maxnodes:
+            break
+    for g in [k for k, v in track.items() if now - v[2] > 3.0]:
+        del track[g]
+    res = []
+    for g, v in track.items():
+        if v[3] >= 8.0 and (now - v[2]) < 1.2:
+            res.append((v[0], v[1], g, v[3], v[4]))
+    res.sort(key=lambda t: -t[0])
+    # 对真正的飞行物做一次结构转储（比抓 Buff0Panel 那种 UI 有用得多）
+    if dump and res and not _gw_seen.get('nodedump'):
+        _gw_seen['nodedump'] = 1
+        try:
+            o0 = res[0][4]
+            _gw_seen['ndump'] = ['FLOATER gid=%s cls=%s'
+                                 % (res[0][2], type(o0).__name__)]
+            for mn in ('getName', 'getTag', 'getContentSize', 'getLocalZOrder',
+                       'getNodeGID', 'getFileName'):
+                try:
+                    v = getattr(o0, mn, None)
+                    if v is None:
+                        continue
+                    v = v() if callable(v) else v
+                    if v is not None:
+                        _gw_seen['ndump'].append('   A %s=%s' % (mn, str(v)[:80]))
+                except Exception:
+                    pass
+            for mn in ('getChildren', 'children'):
+                try:
+                    v = getattr(o0, mn, None)
+                    if v is None:
+                        continue
+                    ch = v() if callable(v) else v
+                    if ch is None:
+                        continue
+                    _lst = list(ch)
+                    _gw_seen['ndump'].append('   CH %s n=%d' % (mn, len(_lst)))
+                    # 单层看不出类型：贴图名在更深的 Image 上，递归挖三层
+                    _gw_seen['ndump'].append('SUB:')
+                    for _sl in _gw_subtree(o0, 3, 40):
+                        _gw_seen['ndump'].append('      ' + _sl)
+                except Exception:
+                    pass
+            try:
+                _rt = o0
+                for _ in range(30):
+                    _pp = _rt.getParent()
+                    if _pp is None:
+                        break
+                    _rt = _pp
+                _tree = _gw_tree(_rt, 4, 140)
+                _gw_seen['ndump'].append('TREE n=%d' % len(_tree))
+                for _tl in _tree:
+                    _gw_seen['ndump'].append('   T ' + _tl)
+            except Exception:
+                pass
+            try:
+                import gc as _gc11
+                _nm11 = {}
+                for _o11 in _gc11.get_objects():
+                    if type(_o11).__name__ != 'Node':
+                        continue
+                    try:
+                        _v11 = _o11.getName()
+                    except Exception:
+                        continue
+                    if not _v11:
+                        continue
+                    _nm11[_v11] = _nm11.get(_v11, 0) + 1
+                _top11 = sorted(_nm11.items(), key=lambda x: -x[1])[:40]
+                _gw_seen['ndump'].append('NODENAMES n=%d' % len(_nm11))
+                for _k11, _c11 in _top11:
+                    _gw_seen['ndump'].append('   NM %s x%d' % (str(_k11)[:40], _c11))
+            except Exception:
+                pass
+        except Exception as _e14:
+            _gw_seen['ndump'] = ['FLOATERERR %s' % str(_e14)[:180]]
+    return res
+
+
+def _gw_tree(root, maxdepth=4, maxnodes=140):
+    """从 root 广度遍历节点树，输出「缩进 类名 名字 可见 位置」。
+    道具是独立一层，名字通常带 item/drop/fly，靠这个能定位到它。"""
+    out = []
+    q = [(root, 0)]
+    while q and len(out) < maxnodes:
+        n, d = q.pop(0)
+        try:
+            cls = type(n).__name__
+        except Exception:
+            cls = '?'
+        nm = ''
+        try:
+            v = n.getName()
+            nm = str(v) if v else ''
+        except Exception:
+            pass
+        vis = ''
+        try:
+            vis = 'V' if n.isVisible() else '-'
+        except Exception:
+            pass
+        pos = _gw_elem_pos(n)
+        ps = ('%.0f,%.0f' % (pos[0], pos[1])) if pos else ''
+        out.append('%s%s %s %s %s' % ('  ' * d, cls, nm, vis, ps))
+        if d < maxdepth:
+            try:
+                for c in list(n.getChildren()):
+                    q.append((c, d + 1))
+            except Exception:
+                pass
+    return out
+
+
+def _gw_snap(sc):
+    """场景快照：标量属性 + 关键表。用于逐帧差分找「会变的字段」。
+    减速/冰冻道具的开关一定体现在某个字段上，差分能把候选直接筛出来。"""
+    snap = {}
+    d = getattr(sc, '__dict__', None)
+    if type(d) is not dict:
+        return snap
+    KEYT = ('FairGhostInfoList', 'EffectGhostInfoList', 'EffectGhostList',
+            'ChoosenModelList', 'FairGhostList', 'GhostItemList')
+    for k in d.keys():
+        try:
+            v = d[k]
+        except Exception:
+            continue
+        tv = type(v)
+        if tv in (int, float, bool):
+            snap[k] = v
+        elif tv is str:
+            snap[k] = v[:60]
+        elif tv in (list, tuple):
+            try:
+                n = len(v)
+            except Exception:
+                continue
+            if k in KEYT:
+                try:
+                    snap[k] = str(list(v))[:1500]
+                except Exception:
+                    pass
+            elif n <= 24:
+                inner = []
+                for e in v:
+                    te = type(e)
+                    if te in (int, float, bool, str):
+                        inner.append(str(e)[:24])
+                    elif te in (list, tuple):
+                        try:
+                            if len(e) <= 8:
+                                inner.append('(' + ','.join(str(x)[:12] for x in e) + ')')
+                        except Exception:
+                            pass
+                if inner:
+                    snap[k] = '|'.join(inner)[:600]
+    return snap
+
+
 def _gw_auto(out, state, seconds, stopflag):
     """持续采样：每 0.2s 记一次实体数量，实体出现后 dump 一次字段。
     行走只有 60s 左右，必须连续采样而不是隔几秒探一次。"""
@@ -851,7 +1378,7 @@ def _gw_auto(out, state, seconds, stopflag):
     lines = []
     try:
         if os.path.exists(out):
-            lines = open(out).read().split('\n')[-260:]
+            lines = open(out).read().split('\n')[-6000:]
     except Exception:
         lines = []
     seen = {}
@@ -865,6 +1392,10 @@ def _gw_auto(out, state, seconds, stopflag):
     meta_done = False
     t0 = time.time()
     lines.append('--- round start')
+    # dirscan 每个采样块重打一次：一次性打印会被后续块的输出挤出窗口
+    _gw_seen['dirscan'] = 0
+    _gw_seen['itemscan'] = 0
+    _gw_seen['nodedump'] = 0
     # 列表去重键按轮重置，否则长度不变就再也不 dump（F[] 曾因此一直缺失）
     for _k in ('L_FairGhostInfoList', 'L_EffectGhostInfoList', 'L_ChoosenModelList'):
         _gw_seen.pop(_k, None)
@@ -876,7 +1407,7 @@ def _gw_auto(out, state, seconds, stopflag):
     def flush():
         try:
             fh = open(out, 'w')
-            fh.write('\n'.join(lines[-1500:]))
+            fh.write('\n'.join(lines[-6000:]))
             fh.close()
         except Exception:
             pass
@@ -908,8 +1439,14 @@ def _gw_auto(out, state, seconds, stopflag):
                 for o in gc.get_objects():
                     try:
                         tn = type(o).__name__
-                        if _gw_sing is None and tn == 'GhostWalkSingleton':
-                            _gw_sing = o
+                        # 按 __module__ 认单例，比类名可靠（同名类到处都有）
+                        if _gw_sing is None:
+                            try:
+                                _md9 = getattr(type(o), '__module__', '') or ''
+                            except Exception:
+                                _md9 = ''
+                            if 'ghostwalk' in _md9.lower():
+                                _gw_sing = o
                         if 'Ghost' in tn and hasattr(o, 'monsterEntities'):
                             sc2 = 0
                             for nm3 in ('EffectGhostList', 'entities', 'monsterEntities',
@@ -1113,6 +1650,296 @@ def _gw_auto(out, state, seconds, stopflag):
                                     pass
                     except Exception:
                         pass
+                    # 3a2c) 差分快照：行走时减速/冰冻道具一定会在某个字段上留痕迹。
+                    # 每 0.5s 把场景的标量属性 + 三张关键表存一份，和上一份逐项比，
+                    # 变了的字段直接打出来。同时单独盯 FairGhostInfoList 的速度列。
+                    try:
+                        _wk9 = getattr(sc, 'IsWalkStart', False)
+                        # 行走时扫一次 dir()，找道具/减速/冰冻相关的暴露属性。
+                        # 这些名字不在 __dict__ 里，只有 dir() 能看到。
+                        if _wk9 and not _gw_seen.get('dirscan'):
+                            _gw_seen['dirscan'] = 1
+                            try:
+                                _tags = ('item', 'prop', 'buff', 'speed', 'slow',
+                                         'freeze', 'ice', 'effect', 'tool', 'debuff',
+                                         'status', 'move', 'add', 'rate', 'per')
+                                _dh = _gw_dirscan(sc, _tags)
+                                lines.append('DIRSCAN n=%d' % len(_dh))
+                                for _h9 in _dh[:150]:
+                                    lines.append('   D ' + _h9)
+                                flush()
+                                _dh2 = _gw_dirscan(type(sc), _tags)
+                                lines.append('CDIRSCAN n=%d' % len(_dh2))
+                                for _h9 in _dh2[:80]:
+                                    lines.append('   C ' + _h9)
+                                flush()
+                            except Exception:
+                                pass
+                            # 道具扫描：每块一次，场景 + 单例都看
+                            try:
+                                if _wk9 and not _gw_seen.get('itemscan'):
+                                    _gw_seen['itemscan'] = 1
+                                    _it = _gw_itemscan(sc, _gw_sing)
+                                    lines.append('ITEMSCAN n=%d' % len(_it))
+                                    for _i10 in _it[:120]:
+                                        lines.append('   I ' + _i10)
+                                    flush()
+                                    # 单例上所有非空容器：道具列表最可能在这里，
+                                    # 关键词扫描漏掉时靠这个兜底（比如叫 pendingXxx）
+                                    try:
+                                        if _gw_sing is not None:
+                                            _sc9 = []
+                                            for _n11 in dir(_gw_sing):
+                                                try:
+                                                    _v11 = getattr(_gw_sing, _n11)
+                                                except Exception:
+                                                    continue
+                                                _t11 = type(_v11)
+                                                if _t11 not in (list, dict, tuple):
+                                                    continue
+                                                try:
+                                                    _l11 = len(_v11)
+                                                except Exception:
+                                                    continue
+                                                if _l11 <= 0:
+                                                    continue
+                                                _sc9.append('%s(%s) n=%d %s'
+                                                            % (_n11, _t11.__name__, _l11,
+                                                               str(_v11)[:160]))
+                                            lines.append('SCONTAIN n=%d' % len(_sc9))
+                                            for _x11 in _sc9[:60]:
+                                                lines.append('   K ' + _x11)
+                                            flush()
+                                    except Exception:
+                                        pass
+                                    _mv = _gw_movers()
+                                    lines.append('MOVERS n=%d' % len(_mv))
+                                    for _i10 in _mv:
+                                        lines.append('   V ' + _i10)
+                                    flush()
+                            except Exception:
+                                pass
+                            try:
+                                import sys as _sys
+                                _tn9 = type(sc)
+                                lines.append('CLS %s mro=%s' % (
+                                    _tn9.__name__,
+                                    ','.join(c.__name__ for c in _tn9.__mro__)))
+                                flush()
+                                _names9 = [n for n in list(_sys.modules.keys())
+                                           if ('ghost' in n.lower() or 'fair' in n.lower())]
+                                lines.append('MODS %d %s'
+                                             % (len(_names9), ','.join(_names9[:30])))
+                                flush()
+                                _hit9 = []
+                                for _nm in _names9:
+                                    _m = _sys.modules.get(_nm)
+                                    if _m is None:
+                                        continue
+                                    try:
+                                        _d = _m.__dict__
+                                    except Exception:
+                                        continue
+                                    for _k, _v in list(_d.items()):
+                                        if _k.startswith('__'):
+                                            continue
+                                        _lk = _k.lower()
+                                        if any(t in _lk for t in
+                                               ('item', 'prop', 'buff', 'slow', 'freeze',
+                                                'ice', 'tool', 'effect')):
+                                            try:
+                                                _s = str(_v)[:180]
+                                            except Exception:
+                                                _s = '?'
+                                            _hit9.append('%s.%s=%s' % (_nm, _k, _s))
+                                lines.append('MODHIT n=%d' % len(_hit9))
+                                for _h9 in _hit9[:120]:
+                                    lines.append('   H ' + _h9)
+                                flush()
+                            except Exception:
+                                pass
+                        if _wk9 and (now - _gw_seen.get('snap_t', 0.0)) > 0.5:
+                            _gw_seen['snap_t'] = now
+                            _sn = _gw_snap(sc)
+                            _pv = _gw_seen.get('snapd')
+                            if _pv is None:
+                                _gw_seen['snapd'] = _sn
+                                lines.append('SNAP n=%d' % len(_sn))
+                                # 首帧把每个字段的当前值都打出来：
+                                # 道具在场时，能直接看出哪个字段非零/非空。
+                                for _k9 in sorted(_sn):
+                                    lines.append('   S %s=%s'
+                                                 % (_k9, str(_sn[_k9])[:110]))
+                                flush()
+                            else:
+                                _ch = []
+                                for _k9 in _sn:
+                                    if _pv.get(_k9) != _sn[_k9]:
+                                        _ch.append('%s=%s' % (_k9, str(_sn[_k9])[:150]))
+                                if _ch:
+                                    lines.append('DIFF ' + ' ; '.join(_ch[:6]))
+                                    flush()
+                                _gw_seen['snapd'] = _sn
+                            # 速度列单独盯：若减速是改 FairGhostInfoList[i][1]，
+                            # 这里会立刻出现 SPDDIFF
+                            try:
+                                _fg9 = getattr(sc, 'FairGhostInfoList', None)
+                                if type(_fg9) is list:
+                                    _cur9 = {}
+                                    for _i9 in range(min(len(_fg9), 40)):
+                                        try:
+                                            _cur9[_i9] = (int(_fg9[_i9][0]),
+                                                          round(float(_fg9[_i9][1]), 4),
+                                                          len(_fg9[_i9]))
+                                        except Exception:
+                                            pass
+                                    _pv9 = _gw_seen.get('fgspd')
+                                    if type(_pv9) is dict:
+                                        _c9 = []
+                                        for _i9, _v9 in _cur9.items():
+                                            _o9 = _pv9.get(_i9)
+                                            if _o9 is not None and _o9 != _v9:
+                                                _c9.append('k%d:id %s->%s spd %s->%s n %s->%s'
+                                                           % (_i9, _o9[0], _v9[0],
+                                                              _o9[1], _v9[1],
+                                                              _o9[2], _v9[2]))
+                                        if _c9:
+                                            lines.append('SPDDIFF ' + ' ; '.join(_c9[:6]))
+                                            flush()
+                                    _gw_seen['fgspd'] = _cur9
+                            except Exception:
+                                pass
+                            # 道具参数也可能挂在 GhostWalkSingleton 上，同样差分一遍（限流 1s）
+                            try:
+                                if _gw_sing is not None and \
+                                        (now - _gw_seen.get('ssnap_t', 0.0)) > 1.0:
+                                    _gw_seen['ssnap_t'] = now
+                                    _s2 = _gw_snap(_gw_sing)
+                                    _p2 = _gw_seen.get('ssnapd')
+                                    if _p2 is None:
+                                        _gw_seen['ssnapd'] = _s2
+                                        lines.append('SSNAP n=%d keys=%s'
+                                                     % (len(_s2),
+                                                        ','.join(sorted(_s2))[:2500]))
+                                        flush()
+                                    else:
+                                        _c2 = [k for k in _s2 if _p2.get(k) != _s2[k]]
+                                        if _c2:
+                                            lines.append('SDIFF ' + ' ; '.join(
+                                                '%s=%s' % (k, str(_s2[k])[:150])
+                                                for k in _c2[:6]))
+                                            flush()
+                                        _gw_seen['ssnapd'] = _s2
+                            except Exception:
+                                pass
+                    except Exception:
+                        pass
+                    # 3a2d) 道具/状态监控。这些字段都只在 dir() 里（__dict__ 没有），
+                    # 差分永远看不到，所以单独按值变化打点。
+                    #   all_buff              全场生效的道具 buff，如 {'bingdong': 1}
+                    #   EffectGhostDict       槽位 -> 实时速度，单只减速/冰冻应该体现在这
+                    #   FairModelSpeedFactor  全场速度系数
+                    try:
+                        _wkb = getattr(sc, 'IsWalkStart', False)
+                        if _wkb and (now - _gw_seen.get('bt', 0.0)) > 0.4:
+                            _gw_seen['bt'] = now
+                            _bn = ('all_buff', 'BuffDict', 'FairModelSpeedFactor',
+                                   'EffectGhostDict', 'FairModelIndexToSpeed',
+                                   'CatchRateFactor', 'ThrowBeanSpeedFactor',
+                                   'BeanHitRate', 'get_buff')
+                            _parts = []
+                            for _n in _bn:
+                                try:
+                                    _v = getattr(sc, _n, None)
+                                except Exception:
+                                    _v = None
+                                _parts.append('%s=%s' % (_n, str(_v)[:150]))
+                            _sgn = ' | '.join(_parts)
+                            if _gw_seen.get('bsig') != _sgn:
+                                _gw_seen['bsig'] = _sgn
+                                lines.append('BUFF ' + _sgn)
+                                flush()
+                    except Exception:
+                        pass
+                    # 3a2e) 飞行道具：只按运动特征认（y 在浮动），不按固定 y 值筛，
+                    # 因为窗口能改大小，道具浮动幅度又大、可能贴近式神头顶。
+                    try:
+                        if (now - _gw_seen.get('ft_t', 0.0)) > 1.0:
+                            _gw_seen['ft_t'] = now
+                            _fl = _gw_floaters(dump=True)
+                            # 类型配对：all_buff 是本局「已生成」的道具计数
+                            # （实测冰冻道具还在飞、BuffDict 还是空时它就已经记上了）。
+                            # 新 gid 出现的那一拍，与上一拍的差集就是刚生成的那个类型。
+                            _ab2 = {}
+                            try:
+                                _abv = getattr(sc, 'all_buff', None)
+                                if type(_abv) is dict:
+                                    _ab2 = dict(_abv)
+                            except Exception:
+                                pass
+                            _abp = _gw_seen.get('abp')
+                            if type(_abp) is not dict:
+                                _abp = {}
+                            _add = [k for k in _ab2 if _ab2[k] > _abp.get(k, 0)]
+                            _gw_seen['abp'] = _ab2
+                            # all_buff 每次 +1 就是「又生成了一个道具」，和 gid 出现顺序一一对应。
+                            # 但两边时序会差一两拍（实测 all_buff 有滞后），所以用双向队列补：
+                            #   key 先到 → 入队，等下一个新 gid 领走
+                            #   gid 先到 → 记空并挂进 untyped，等下一个 key 补上
+                            _gm = _gw_seen.get('gidmap')
+                            if type(_gm) is not dict:
+                                _gm = {}
+                            _q = _gw_seen.get('qkeys')
+                            if type(_q) is not list:
+                                _q = []
+                            _un = _gw_seen.get('untyped')
+                            if type(_un) is not list:
+                                _un = []
+                            for _k12 in _add:
+                                if _un:
+                                    _gm[_un.pop(0)] = _k12
+                                else:
+                                    _q.append(_k12)
+                            for _x12, _y12, _g12, _a12, _o12 in _fl:
+                                if _g12 in _gm:
+                                    continue
+                                if _q:
+                                    _gm[_g12] = _q.pop(0)
+                                else:
+                                    _gm[_g12] = ''
+                                    _un.append(_g12)
+                            _gw_seen['gidmap'] = _gm
+                            _gw_seen['qkeys'] = _q
+                            _gw_seen['untyped'] = _un
+                            lines.append('FLOAT n=%d add=%s'
+                                         % (len(_fl), ','.join(_add)))
+                            for _x12, _y12, _g12, _a12, _o12 in _fl[:12]:
+                                lines.append('   F %.1f,%.1f gid=%s dy=%.1f type=%s'
+                                             % (_x12, _y12, _g12, _a12,
+                                                _gm.get(_g12, '?')))
+                            flush()
+                            if _gw_seen.get('ndump'):
+                                for _dl in _gw_seen['ndump']:
+                                    lines.append(_dl)
+                                _gw_seen['ndump'] = None
+                                flush()
+                            _ip = os.path.join(os.path.dirname(out), 'gw_itempos.txt')
+                            _iq = _ip + '.tmp'
+                            _fi = open(_iq, 'w')
+                            for _x12, _y12, _g12, _a12, _o12 in _fl:
+                                _fi.write('%.1f|%.1f|%s\n'
+                                          % (_x12, _y12, _gm.get(_g12, '')))
+                            _fi.close()
+                            try:
+                                os.remove(_ip)
+                            except Exception:
+                                pass
+                            os.rename(_iq, _ip)
+                    except Exception as _e13:
+                        lines.append('FLOATERR %s' % str(_e13)[:150])
+                        flush()
+                    except Exception:
+                        pass
                     # 3a3) 行走状态标量
                     try:
                         scal = {}
@@ -1202,26 +2029,6 @@ def _gw_auto(out, state, seconds, stopflag):
                             flush()
                     except Exception:
                         pass
-                    # 3a3b2) 行走中每 10 秒抓一帧，最多 5 帧，用于标定世界坐标→像素
-                    try:
-                        walk = getattr(sc, 'IsWalkStart', False)
-                        if walk:
-                            cnt = _gw_seen.get('shots', 0)
-                            last = _gw_seen.get('lastshot', 0.0)
-                            if cnt < 5 and (now - last) > 10.0:
-                                _gw_seen['shots'] = cnt + 1
-                                _gw_seen['lastshot'] = now
-                                sp = os.path.join(os.path.dirname(out), 'shot.flag')
-                                try:
-                                    open(sp, 'w').close()
-                                    lines.append('SHOT #%d born=%s alive=%s' % (
-                                        cnt + 1, getattr(sc, 'BornGhostNum', -1),
-                                        getattr(sc, 'AliveGhostNum', -1)))
-                                    flush()
-                                except Exception:
-                                    pass
-                    except Exception:
-                        pass
                     # 3a3b3) 按出生序号算每只的精确世界坐标（幽灵按 born 顺序编号）
                     try:
                         bornN = getattr(sc, 'BornGhostNum', 0)
@@ -1229,11 +2036,32 @@ def _gw_auto(out, state, seconds, stopflag):
                             fg = getattr(sc, 'FairGhostInfoList', None)
                             sv = _vecnum(getattr(sc, 'EffectGhostStartPos', None))
                             ev = _vecnum(getattr(sc, 'EffectGhostEndPos', None))
+                            # 全场速度系数：FairModelSpeedFactor 是游戏自己的减速倍率。
+                            # 实测减速时 =0.5、恢复时 =1.0，冰冻应为 0。
+                            _mul_all = 1.0
+                            try:
+                                _fm9 = getattr(sc, 'FairModelSpeedFactor', None)
+                                if type(_fm9) in (int, float) and 0.0 <= _fm9 <= 2.0:
+                                    _mul_all = float(_fm9)
+                            except Exception:
+                                pass
+                            _gw_seen['mulall'] = _mul_all
+                            # 有效时间轴：每帧只推进 dt×倍率。减速时它走得慢，
+                            # 冰冻时它停住，prog 和位置自然跟着对，不用事后修正。
+                            _efft = _gw_seen.get('efft', 0.0)
+                            _lastt = _gw_seen.get('efft_t', 0.0)
+                            if _lastt > 0.0:
+                                _dt9 = now - _lastt
+                                if 0.0 < _dt9 < 2.0:
+                                    _efft += _dt9 * _mul_all
+                            _gw_seen['efft'] = _efft
+                            _gw_seen['efft_t'] = now
                             # 换局检测：born 计数回退说明上一局已结束。
                             # 出生表必须清空重来，否则新局沿用上一局的时间戳，
                             # 算出的存活秒数是几十秒、进度直接顶到 1，点击点会一直偏。
                             if bornN < _gw_seen.get('bornlast', 0) - 2:
                                 _gw_born_t.clear()
+                                _gw_eff_born.clear()
                                 _gw_first_f1.clear()
                                 _gw_seen['bornlast'] = 0
                                 _gw_seen['psig'] = None
@@ -1257,8 +2085,6 @@ def _gw_auto(out, state, seconds, stopflag):
                                 # 实测：式神从进入可观测区到走出左侧约 8 秒。
                                 # fi[1] 推出来是 40 秒（差 5 倍），绝对单位不可用，只留相对差异。
                                 _T = 8.0
-                                if not _gw_seen.get('T'):
-                                    _gw_seen['T'] = _T
                                 try:
                                     _alive = int(getattr(sc, 'AliveGhostNum', bornN) or bornN)
                                 except Exception:
@@ -1266,6 +2092,7 @@ def _gw_auto(out, state, seconds, stopflag):
                                 _iv = _T / max(1, min(_alive, bornN))
                                 for k in range(1, bornN + 1):
                                     _gw_born_t[k] = now - (bornN - k) * _iv
+                                    _gw_eff_born[k] = _efft - (bornN - k) * _iv
                                 _gw_seen['bornlast'] = bornN
                                 lines.append('BORN 首次接入 bornN=%d alive=%d T=%.1fs iv=%.2fs'
                                              % (bornN, _alive, _T, _iv))
@@ -1276,15 +2103,13 @@ def _gw_auto(out, state, seconds, stopflag):
                                 if bornN > prev and (bornN - prev) <= 20:
                                     for k in range(prev + 1, bornN + 1):
                                         _gw_born_t.setdefault(k, now)
+                                        _gw_eff_born.setdefault(k, _efft)
                                 _gw_seen['bornlast'] = bornN
                             if type(fg) is list and isinstance(sv, tuple) and isinstance(ev, tuple):
                                 span = ev[0] - sv[0]
-                                # 自动标定「单只走完全程的秒数」。
-                                # fi[1] 的绝对单位不可靠（实测按它算要 40 秒才走完，
-                                # 而游戏里十几秒就到左边了），但它的相对差异是真的。
-                                # 用 出生间隔 × 同时在场数 反推真实全程时长：
-                                #   T = (Δt / ΔbornN) × AliveGhostNum
-                                # 这是在用游戏自己的节奏校准，不依赖任何配置。
+                                # 全程时长固定 8 秒（用户实测：式神从进入可观测区到走出左侧约 8s）。
+                                # 之前试过用「出生间隔 × 在场数」自动标定，但 AliveGhostNum 每掉一只
+                                # T 就从 10.5 跳到 9.0，prog 跟着跳，x 一顿一顿的，反而更差。
                                 _avgspd = _gw_seen.get('avgspd', 0.025)
                                 try:
                                     if not _gw_seen.get('avgspd'):
@@ -1295,42 +2120,15 @@ def _gw_auto(out, state, seconds, stopflag):
                                             _gw_seen['avgspd'] = _avgspd
                                 except Exception:
                                     pass
+                                _T = 8.0
+                                # 已收服的 id：这些已经砸掉并从场上消失，
+                                # 不再出现在目标表里，否则脚本会对着空位一直砸。
                                 try:
-                                    _bh = _gw_seen.get('bh')
-                                    if type(_bh) is not list:
-                                        _bh = []
-                                        _gw_seen['bh'] = _bh
-                                    if not _bh or _bh[-1][1] != bornN:
-                                        _bh.append((now, bornN))
-                                        if len(_bh) > 60:
-                                            del _bh[:-60]
-                                    if len(_bh) >= 2:
-                                        _t0h, _b0h = _bh[0]
-                                        _t1h, _b1h = _bh[-1]
-                                        _dn = _b1h - _b0h
-                                        _dt = _t1h - _t0h
-                                        if _dn >= 3 and _dt > 1.0:
-                                            _iv2 = _dt / _dn
-                                            try:
-                                                _al2 = int(getattr(sc, 'AliveGhostNum', 0) or 0)
-                                            except Exception:
-                                                _al2 = 0
-                                            if _al2 > 0 and 0.1 < _iv2 < 20.0:
-                                                _Test = _iv2 * _al2
-                                                # 只接受落在合理区间的标定值，防止 Alive 抖动把 T 带偏
-                                                if 4.0 < _Test < 20.0:
-                                                    _prevT = _gw_seen.get('T', 0.0)
-                                                    if abs(_Test - _prevT) > 0.5:
-                                                        _gw_seen['T'] = _Test
-                                                        lines.append(
-                                                            'T 标定 %.1fs (iv=%.2f alive=%d)'
-                                                            % (_Test, _iv2, _al2))
-                                                        flush()
+                                    _rwv = getattr(_gw_sing if _gw_sing is not None else sc,
+                                                   'rewardHeroList', None)
+                                    _rwset = set(int(x) for x in (_rwv or []))
                                 except Exception:
-                                    pass
-                                _T = _gw_seen.get('T', 0.0)
-                                if _T < 4.0:
-                                    _T = 8.0
+                                    _rwset = set()
                                 out2 = []
                                 # 在场集合：EffectGhostInfoList 是「当前屏幕上真实存在的槽位」，
                                 # 在场集合仅用于日志核对：EffectGhostInfoList 实测只有 6 项，
@@ -1366,7 +2164,9 @@ def _gw_auto(out, state, seconds, stopflag):
                                         spd = float(fi[1])
                                     except Exception:
                                         pass
-                                    age = now - t_k
+                                    if _rwset and hid > 0 and int(hid) in _rwset:
+                                        continue      # 已收服，不在场
+                                    age = _efft - _gw_eff_born.get(k, _efft)
                                     # 该浮点可能是「速度」也可能是「当前进度」：
                                     # 同一序号上它若随时间增大，就是进度，直接用。
                                     f1 = 0.0
@@ -1378,12 +2178,16 @@ def _gw_auto(out, state, seconds, stopflag):
                                     if f1 > first + 0.02 or f1 > first * 1.15:
                                         prog = f1
                                     elif _T > 1.5:
-                                        # 用标定出的全程时长换算，个体快慢按速度比修正
-                                        prog = (age / _T) * (spd / max(1e-6, _avgspd))
+                                        # age 从「出生」算，但式神出生点在屏幕右侧外，
+                                        # 走进画面还要约 1 秒。不减掉这段，prog 会系统性偏大，
+                                        # 落点一直压在式神左边 —— 这就是之前砸不中的主因。
+                                        prog = ((age - 1.0) / _T) * (spd / max(1e-6, _avgspd))
                                     else:
                                         prog = age * spd
                                     if prog >= 1.0:
-                                        continue      # 已走完离场
+                                        # age 用的是「有效时间」，减速时它走得慢、冰冻时停住，
+                                        # 所以能算出 prog>=1 就是真的走完了，不需要再留余量。
+                                        continue
                                     if prog < 0.0:
                                         prog = 0.0
                                     wx = sv[0] + span * prog
@@ -1391,8 +2195,9 @@ def _gw_auto(out, state, seconds, stopflag):
                                                 % (k, hid, age, wx, spd, prog))
                                 lines.append('POS ' + ' | '.join(out2))
                                 flush()
-                                # 供点击使用：id|进度|存活秒数
-                                # 只写在场的式子，砸中即消失，脚本侧据此停手
+                                # 供点击使用：id|进度|存活秒数|速度倍率
+                                # 速度倍率 1.0=正常，<1 减速，0 冰冻。脚本按它缩放提前量，
+                                # 冰冻时原地砸（不预判）。倍率表目前为空，等道具字段确认后填入。
                                 try:
                                     tp = os.path.join(os.path.dirname(out), 'gw_targets.txt')
                                     tq = tp + '.tmp'
@@ -1400,7 +2205,8 @@ def _gw_auto(out, state, seconds, stopflag):
                                     for item in out2:
                                         f2 = item.split('/')
                                         if len(f2) >= 6:
-                                            fwt.write('%s|%s|%s\n' % (f2[1], f2[5], f2[2]))
+                                            fwt.write('%s|%s|%s|%.3f\n'
+                                                      % (f2[1], f2[5], f2[2], _mul_all))
                                     fwt.close()
                                     try:
                                         os.remove(tp)
@@ -1966,26 +2772,12 @@ static DWORD WINAPI EntityScanWorkerThread(LPVOID) {
             }
         }
 
-        // 采样线程识别到行走开始后会写 shot.flag，这里执行一次真实截图
+        // 自动截图已停用：投豆只需要内存数据，截图会白占渲染线程。
+        // 采样线程若还写 shot.flag，直接清掉，不做 CaptureFrame。
         {
             static const std::string shotFlag = pyprobe::ModuleFilePath(g_hModule, "shot.flag");
             if (GetFileAttributesA(shotFlag.c_str()) != INVALID_FILE_ATTRIBUTES) {
                 DeleteFileA(shotFlag.c_str());
-                static int shotSeq = 0;
-                ++shotSeq;
-                wchar_t name[64] = { 0 };
-                swprintf(name, 64, L"walk_%d.png", shotSeq);
-                const std::wstring png = pyprobe::ModuleFilePathW(g_hModule, name);
-                const DWORD r = ::CaptureFrame(png.c_str());
-                Log(L"自动截图: %ls 结果=%lu", png.c_str(), r);
-
-                // 运动检测需要「相隔约 1.2 秒的两帧」：背景抵消，只剩移动的式神
-                const std::wstring f1 = pyprobe::ModuleFilePathW(g_hModule, L"fast_1.png");
-                const std::wstring f2 = pyprobe::ModuleFilePathW(g_hModule, L"fast_2.png");
-                const DWORD r1 = ::CaptureFrame(f1.c_str());
-                Sleep(1200);
-                const DWORD r2 = ::CaptureFrame(f2.c_str());
-                Log(L"快速双帧: fast_1=%lu fast_2=%lu", r1, r2);
             }
         }
 
