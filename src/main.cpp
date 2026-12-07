@@ -240,7 +240,80 @@ struct Dx11EntityShared {
 };
 #pragma pack(pop)
 
+// 百鬼实时状态：与主项目 src/game/capture/Dx11CaptureShared.h 里的布局必须逐字节一致
+#define GW_LIVE_MAGIC      0x474C4956u
+#define GW_LIVE_VERSION    1u
+#define GW_LIVE_TARGET_CAP 64
+#define GW_LIVE_ITEM_CAP   16
+#define GW_LIVE_REWARD_CAP 32
+
+#pragma pack(push, 4)
+struct GwLiveTarget {
+    uint32_t heroId;
+    float    prog;
+    float    age;
+    float    mul;
+};
+struct GwLiveItem {
+    float    x;
+    float    y;
+    char     type[16];
+};
+struct GwLiveShared {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t sequence;
+    uint32_t targetCount;
+    uint32_t itemCount;
+    uint32_t walk;
+    uint32_t born;
+    uint32_t alive;
+    uint32_t hit;
+    uint32_t throwN;
+    uint32_t bean;
+    uint32_t rewardCount;
+    uint32_t reserved;
+    GwLiveTarget targets[GW_LIVE_TARGET_CAP];
+    GwLiveItem   items[GW_LIVE_ITEM_CAP];
+    uint32_t     rewardIds[GW_LIVE_REWARD_CAP];
+};
+#pragma pack(pop)
+
 static void Log(const wchar_t* fmt, ...);   // 前置声明（正式定义在文件后段）
+
+// 百鬼夜行实时状态（Python 侧写，主项目读）
+static const std::wstring& GwLiveName() {
+    static const std::wstring name = MakePidScopedName(L"OnmyojiGwLive");
+    return name;
+}
+static HANDLE g_gwLiveMapping = nullptr;
+static GwLiveShared* g_gwLiveView = nullptr;
+
+static bool EnsureGwLiveShared() {
+    if (g_gwLiveView) return true;
+    Log(L"GwLive: 开始创建 total=%u", (unsigned)sizeof(GwLiveShared));
+    const size_t total = sizeof(GwLiveShared);
+    g_gwLiveMapping = CreateFileMappingW(
+        INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+        0, (DWORD)total, GwLiveName().c_str());
+    if (!g_gwLiveMapping) {
+        Log(L"百鬼共享内存 CreateFileMapping 失败: %lu", GetLastError());
+        return false;
+    }
+    g_gwLiveView = (GwLiveShared*)MapViewOfFile(g_gwLiveMapping,
+        FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, total);
+    if (!g_gwLiveView) {
+        Log(L"百鬼共享内存 MapViewOfFile 失败: %lu", GetLastError());
+        CloseHandle(g_gwLiveMapping);
+        g_gwLiveMapping = nullptr;
+        return false;
+    }
+    memset(g_gwLiveView, 0, total);
+    g_gwLiveView->magic = GW_LIVE_MAGIC;
+    g_gwLiveView->version = GW_LIVE_VERSION;
+    Log(L"百鬼共享内存已创建: %s (%u 字节)", GwLiveName().c_str(), (unsigned)total);
+    return true;
+}
 
 static bool EnsureEntityShared() {
     if (g_entitySharedView) return true;
@@ -625,6 +698,72 @@ _gw_birth = {}
 _gw_born_t = {}
 _gw_first_f1 = {}   # 记录每个序号首次看到的浮点，用于判断它是速度还是进度
 _gw_eff_born = {}   # 每个序号的出生「有效时间」：减速时有效时间走得慢
+
+# --- 百鬼实时状态共享内存 -------------------------------------------------
+# 走内存而不是写文件：省掉每 0.1s 三次 rename 的磁盘/杀软开销，
+# 也让 targets/items/stats 来自同一帧。写入用 seqlock（写完才抬 sequence）。
+import mmap as _mmap
+import struct as _struct
+import os as _os
+
+_GWLIVE_BYTES = 52 + 64 * 16 + 16 * 24 + 32 * 4   # 1588
+_gw_live = None
+
+
+def _gwLiveOpen():
+    global _gw_live
+    if _gw_live is not None:
+        return _gw_live
+    try:
+        _gw_live = _mmap.mmap(-1, _GWLIVE_BYTES,
+                              tagname='OnmyojiGwLive_%d' % _os.getpid())
+    except Exception:
+        _gw_live = False
+    return _gw_live
+
+
+def _gwLiveWrite(tg, items, st):
+    """tg: [(heroId, prog, age, mul)]  items: [(x, y, type)]
+    st: (walk, born, alive, hit, throw, bean, rewardIds)"""
+    m = _gwLiveOpen()
+    if not m:
+        return False
+    try:
+        seq = _gw_seen.get('lseq', 0) + 1
+        _gw_seen['lseq'] = seq
+        tg = tg[:64]
+        items = items[:16]
+        rw = list(st[6])[:32]
+        m.seek(0)
+        m.write(_struct.pack('<13I', 0x474C4956, 1, 0, len(tg), len(items),
+                             st[0], st[1], st[2], st[3], st[4], st[5],
+                             len(rw), 0))
+        for t in tg:
+            m.write(_struct.pack('<I3f', int(t[0]), float(t[1]), float(t[2]),
+                                 float(t[3])))
+        for _ in range(64 - len(tg)):
+            m.write(_struct.pack('<16x'))
+        for it in items:
+            m.write(_struct.pack('<2f16s', float(it[0]), float(it[1]),
+                                 str(it[2])[:15].encode('ascii')))
+        for _ in range(16 - len(items)):
+            m.write(_struct.pack('<24x'))
+        for r in rw:
+            try:
+                m.write(_struct.pack('<I', int(str(r).split(':')[0])))
+            except Exception:
+                m.write(_struct.pack('<I', 0))
+        for _ in range(32 - len(rw)):
+            m.write(_struct.pack('<I', 0))
+        # 数据写完再抬 sequence：读端前后各读一次比对，避免读到半帧
+        m.seek(8)
+        m.write(_struct.pack('<I', seq))
+        return True
+    except Exception as _e:
+        _gw_seen['lwerr'] = str(_e)[:80]
+        return False
+
+
 def _gw_find():
     global _gw
     best = None
@@ -1320,6 +1459,38 @@ def _gw_tree(root, maxdepth=4, maxnodes=140):
                     q.append((c, d + 1))
             except Exception:
                 pass
+    return out
+
+
+def _gw_settle(sc, sing):
+    """结算界面探针：把场景/单例上所有非空容器连同内容打出来。
+    rewardHeroList 在这条链路上读不到，就得先找到碎片到底挂在哪个字段。"""
+    out = []
+    for root, tag in ((sc, 'S'), (sing, 'G')):
+        if root is None:
+            continue
+        try:
+            names = dir(root)
+        except Exception:
+            continue
+        for n in names:
+            if n.startswith('_'):
+                continue
+            try:
+                v = getattr(root, n)
+            except Exception:
+                continue
+            t = type(v)
+            if t not in (list, tuple, dict):
+                continue
+            try:
+                ln = len(v)
+            except Exception:
+                ln = -1
+            if ln <= 0:
+                continue
+            out.append('%s.%s %s n=%d %s'
+                       % (tag, n, t.__name__, ln, str(v)[:220]))
     return out
 
 
@@ -2130,6 +2301,7 @@ def _gw_auto(out, state, seconds, stopflag):
                                 except Exception:
                                     _rwset = set()
                                 out2 = []
+                                _lts = []
                                 # 在场集合：EffectGhostInfoList 是「当前屏幕上真实存在的槽位」，
                                 # 在场集合仅用于日志核对：EffectGhostInfoList 实测只有 6 项，
                                 # 是「显示槽位」而不是全部在场者（BornGhostNum 可到 36），
@@ -2191,8 +2363,11 @@ def _gw_auto(out, state, seconds, stopflag):
                                     if prog < 0.0:
                                         prog = 0.0
                                     wx = sv[0] + span * prog
+                                    if hid > 0:
+                                        _lts.append((hid, prog, age, _mul_all))
                                     out2.append('%d/%d/%.1f/%.1f/%.4f/%.3f'
                                                 % (k, hid, age, wx, spd, prog))
+                                _gw_seen['lt'] = _lts
                                 lines.append('POS ' + ' | '.join(out2))
                                 flush()
                                 # 供点击使用：id|进度|存活秒数|速度倍率
@@ -2433,18 +2608,46 @@ def _gw_auto(out, state, seconds, stopflag):
                             _gw_poll(state)
                     except Exception:
                         pass
+                    # 结算探针：不限 IsWalkStart，结算界面也要能看到碎片挂在哪
+                    try:
+                        if (now - _gw_seen.get('stt', 0.0)) > 2.0:
+                            _gw_seen['stt'] = now
+                            _sl = _gw_settle(sc, _gw_sing)
+                            lines.append('SETTLE n=%d scene=%s'
+                                         % (len(_sl), type(sc).__name__))
+                            for _x14 in _sl[:40]:
+                                lines.append('   W ' + _x14)
+                            flush()
+                    except Exception:
+                        pass
                     # 行走状态落盘，供脚本侧读取：walk|born|alive|hit|throw|bean|slots
                     try:
                         stp = os.path.join(os.path.dirname(out), 'gw_stats.txt')
                         fhw = open(stp, 'w')
                         # 奖励列表才是「砸中/收服」的权威来源：hitCount 实测不涨，
                         # 但碎片确实入账，所以把 rewardHeroList 一并写出去。
+                        # 碎片只认 RewardList：[[itemId, count, heroId], ...]
+                        # rewardHeroList 在结算场景上压根不存在（实测全零）
                         rw = []
                         try:
-                            src2 = _gw_sing if _gw_sing is not None else sc
-                            rw = list(getattr(src2, 'rewardHeroList', []) or [])
+                            _rl9 = getattr(sc, 'RewardList', None)
+                            if _rl9:
+                                for _it9 in _rl9:
+                                    rw.append('%d:%d' % (int(_it9[2]), int(_it9[1])))
+                            else:
+                                _src2 = _gw_sing if _gw_sing is not None else sc
+                                for _x9 in (getattr(_src2, 'rewardHeroList', []) or []):
+                                    rw.append('%d:1' % int(_x9))
                         except Exception:
                             rw = []
+                        _gw_seen['ls'] = (
+                            1 if getattr(sc, 'IsWalkStart', False) else 0,
+                            int(getattr(sc, 'BornGhostNum', 0) or 0),
+                            int(getattr(sc, 'AliveGhostNum', 0) or 0),
+                            int(getattr(sc, 'hitCount', 0) or 0),
+                            int(getattr(sc, 'throwCount', 0) or 0),
+                            int(getattr(sc, 'TotalBeanNum', 0) or 0),
+                            rw)
                         fhw.write('%d|%d|%d|%d|%d|%d|%d|%d|%s' % (
                             1 if getattr(sc, 'IsWalkStart', False) else 0,
                             int(getattr(sc, 'BornGhostNum', 0) or 0),
@@ -2461,7 +2664,23 @@ def _gw_auto(out, state, seconds, stopflag):
         except Exception:
             lines.append('loop err %.1f %s' % (now - t0, traceback.format_exc()[:200]))
             flush()
-        time.sleep(0.2)
+        try:
+            _ok14 = _gwLiveWrite(_gw_seen.get('lt') or [],
+                                 _gw_seen.get('li') or [],
+                                 _gw_seen.get('ls') or (0, 0, 0, 0, 0, 0, []))
+            if not _gw_seen.get('lwlog'):
+                _gw_seen['lwlog'] = 1
+                lines.append('LIVEW ok=%s tg=%d items=%d rw=%d bean=%s err=%s'
+                             % (_ok14, len(_gw_seen.get('lt') or []),
+                                len(_gw_seen.get('li') or []),
+                                len((_gw_seen.get('ls') or (0,0,0,0,0,0,[]))[6] or []),
+                                (_gw_seen.get('ls') or (0,0,0,0,0,0,[]))[5],
+                                _gw_seen.get('lwerr', '')))
+                flush()
+        except Exception as _e14:
+            lines.append('LIVEW fail %s' % str(_e14)[:100])
+            flush()
+        time.sleep(0.1)
     lines.append('auto end %.1f' % (time.time() - t0))
     flush()
     return 'ok'
@@ -2700,6 +2919,7 @@ static void RunDictProbe() {
 
 static DWORD WINAPI EntityScanWorkerThread(LPVOID) {
     if (!EnsureEntityShared()) return 1;
+    EnsureGwLiveShared();
     pyprobe::EnsureGwBridge(g_hModule);
 
     // 只跑 Python dict 探针，不再做整地址空间差分。
@@ -3497,6 +3717,9 @@ HRESULT STDMETHODCALLTYPE hkPresent(IDXGISwapChain* pSwapChain, UINT SyncInterva
                 g_device->GetImmediateContext(&g_context);
                 if (g_context) {
                     g_initialized.store(true);
+                    // 百鬼共享内存与实体扫描无关，必须在这里无条件建好，
+                    // 否则不用实体扫描的方案（如百鬼夜行）永远拿不到数据。
+                    EnsureGwLiveShared();
                     Log(L"钩子初始化成功 - 设备=%p, 上下文=%p", g_device, g_context);
                     // 记录输出窗口与后备缓冲区尺寸，供点击工作线程使用
                     DXGI_SWAP_CHAIN_DESC scd = {};
