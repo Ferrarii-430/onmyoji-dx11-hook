@@ -1315,8 +1315,24 @@ def _gw_floaters(ytop=520, maxnodes=500, dump=False):
         _gw_seen['ftrack'] = track
     scanned = 0
     first = None
-    _tbudget = now + 0.15          # 时间预算：超了就先收，别把游戏拖卡
-    for o in gc.get_objects():
+    # 全堆遍历很贵（几百个 Node × 多个 getattr），限到 1 秒一次；
+    # 其余调用只刷新下面已跟踪的那几只有坐标的对象，微秒级。
+    _needScan = (now - _gw_seen.get('fts', 0.0)) > 2.0
+    if _needScan:
+        _gw_seen['fts'] = now
+    # Node 列表缓存 5 秒：gp.get_objects() 每次都要遍历整个堆（几万个对象），
+    # 是这块最贵的操作。缓存后只做「读坐标」，成本降到原来的几分之一。
+    _nc = _gw_seen.get('nodecache')
+    if _needScan and (not _nc or (now - _gw_seen.get('nodet', 0.0)) > 5.0):
+        try:
+            _nc = [o for o in gc.get_objects()
+                   if type(o).__name__ in ('Node', 'Sprite', 'Widget', 'Layer')]
+        except Exception:
+            _nc = []
+        _gw_seen['nodecache'] = _nc
+        _gw_seen['nodet'] = now
+    _tbudget = now + 0.12          # 时间预算：超了就先收，别把游戏拖卡
+    for o in (_nc if (_needScan and _nc) else ()):
         if time.time() > _tbudget:
             break
         try:
@@ -1350,6 +1366,28 @@ def _gw_floaters(ytop=520, maxnodes=500, dump=False):
         scanned += 1
         if scanned >= maxnodes:
             break
+    # 已跟踪的道具每轮都重读一次坐标：只碰这几个对象，开销可忽略，
+    # 但更新频率从 1s 提到 0.1s，落点才跟得上道具移动。
+    for _g13, _v13 in list(track.items()):
+        try:
+            _p13 = _gw_elem_pos(_v13[4])
+        except Exception:
+            continue
+        if _p13 is None:
+            continue
+        try:
+            _x13 = float(_p13[0])
+            _y13 = float(_p13[1])
+        except Exception:
+            continue
+        if not (0.0 < _y13 < float(ytop) and 0.0 < _x13 < 4000.0):
+            continue
+        if abs(_y13 - _v13[1]) > 0.5:
+            _v13[3] += abs(_y13 - _v13[1])
+        _v13[0] = _x13
+        _v13[1] = _y13
+        _v13[2] = now
+
     for g in [k for k, v in track.items() if now - v[2] > 3.0]:
         del track[g]
     res = []
@@ -2097,10 +2135,13 @@ def _gw_auto(out, state, seconds, stopflag):
                             _ip = os.path.join(os.path.dirname(out), 'gw_itempos.txt')
                             _iq = _ip + '.tmp'
                             _fi = open(_iq, 'w')
+                            _li9 = []
                             for _x12, _y12, _g12, _a12, _o12 in _fl:
+                                _li9.append((_x12, _y12, _gm.get(_g12, '')))
                                 _fi.write('%.1f|%.1f|%s\n'
                                           % (_x12, _y12, _gm.get(_g12, '')))
                             _fi.close()
+                            _gw_seen['li'] = _li9
                             try:
                                 os.remove(_ip)
                             except Exception:
@@ -2608,6 +2649,170 @@ def _gw_auto(out, state, seconds, stopflag):
                             _gw_poll(state)
                     except Exception:
                         pass
+                    # FairModelPosDict / FairModelDict：长度 33~36，和式神数量对得上。
+                    # 如果 value 是坐标，落点就能直接用真实位置，不再靠 prog 推算。
+                    try:
+                        if not _gw_seen.get('fmp1'):
+                            _fmp1 = getattr(sc, 'FairModelPosDict', None)
+                            if type(_fmp1) is dict and _fmp1:
+                                _gw_seen['fmp1'] = 1
+                                _it1 = list(_fmp1.items())[:4]
+                                lines.append('FMP n=%d sample=%s'
+                                             % (len(_fmp1), str(_it1)[:400]))
+                                flush()
+                    except Exception:
+                        pass
+                    # 配对探针：FMI[heroId] = 槽位，FMP[槽位] = 3D 坐标，
+                    # 两者合起来就是每只式神的真实位置。同时打 prog 便于标定换算系数。
+                    try:
+                        if (now - _gw_seen.get('pairt', 0.0)) > 3.0:
+                            _gw_seen['pairt'] = now
+                            _fmi4 = getattr(sc, 'FairModelIndexDict', None)
+                            _fmp4 = getattr(sc, 'FairModelPosDict', None)
+                            if type(_fmi4) is dict and type(_fmp4) is dict and _fmi4:
+                                _pr4 = []
+                                for _h4, _s4 in list(_fmi4.items())[:8]:
+                                    _p4 = _fmp4.get(_s4)
+                                    if _p4 is None:
+                                        continue
+                                    try:
+                                        _pr4.append('%d:s%d x=%.0f'
+                                                    % (int(_h4), int(_s4), float(_p4[0])))
+                                    except Exception:
+                                        pass
+                                if _pr4:
+                                    lines.append('PAIR ' + ' | '.join(_pr4))
+                                    flush()
+                    except Exception:
+                        pass
+                    # 持续采样模型位置与索引映射：FairModelPosDict 的 value 是 3D 坐标，
+                    # FairModelIndexDict 大概率是「槽位 -> heroId」，两者合起来才能定位每只。
+                    try:
+                        if (now - _gw_seen.get('fmpt', 0.0)) > 3.0:
+                            _gw_seen['fmpt'] = now
+                            _fmp3 = getattr(sc, 'FairModelPosDict', None)
+                            _fmi3 = getattr(sc, 'FairModelIndexDict', None)
+                            if type(_fmp3) is dict and _fmp3:
+                                lines.append('FMP n=%d %s'
+                                             % (len(_fmp3), str(list(_fmp3.items())[:4])[:320]))
+                            if type(_fmi3) is dict and _fmi3:
+                                lines.append('FMI n=%d %s'
+                                             % (len(_fmi3), str(list(_fmi3.items())[:6])[:320]))
+                            flush()
+                    except Exception:
+                        pass
+                    # FairModelDict 的 key 差集：砸中/离场都会少一项，少的是谁就是答案
+                    try:
+                        _fmd2 = getattr(sc, 'FairModelDict', None)
+                        if type(_fmd2) is dict:
+                            _k2 = set(_fmd2.keys())
+                            _p2 = _gw_seen.get('fmdprev')
+                            if _p2 is not None and _p2 != _k2:
+                                lines.append('FMD gone=%s new=%s'
+                                             % (sorted(_p2 - _k2)[:6],
+                                                sorted(_k2 - _p2)[:6]))
+                                flush()
+                                _gw_seen['fmdprev'] = _k2
+                            elif _p2 is None:
+                                _gw_seen['fmdprev'] = _k2
+                                lines.append('FMD init n=%d keys=%s'
+                                             % (len(_k2), sorted(_k2)[:8]))
+                                flush()
+                    except Exception:
+                        pass
+                    # 容器长度差分：砸中时哪个 list/dict 变了，那里就是「当前已砸到」的暂存区。
+                    # RewardList 是结算时一次性填的，中间肯定还有一个随砸中增长的容器。
+                    try:
+                        _sc16 = {}
+                        for _n16 in dir(sc):
+                            if _n16.startswith('_'):
+                                continue
+                            try:
+                                _v16 = getattr(sc, _n16)
+                            except Exception:
+                                continue
+                            if type(_v16) in (list, tuple, dict):
+                                try:
+                                    _sc16[_n16] = len(_v16)
+                                except Exception:
+                                    pass
+                        _pv16 = _gw_seen.get('sc16prev')
+                        _alv16 = int(getattr(sc, 'AliveGhostNum', 0) or 0)
+                        _palv16 = _gw_seen.get('alv16prev')
+                        if _pv16 is not None and _palv16 is not None and _alv16 < _palv16:
+                            _dl16 = []
+                            for _k16, _l16 in _sc16.items():
+                                _o16 = _pv16.get(_k16)
+                                if _o16 is not None and _o16 != _l16:
+                                    _dl16.append('%s %d->%d' % (_k16, _o16, _l16))
+                            if _dl16:
+                                lines.append('DDIFF alive %d->%d | %s'
+                                             % (_palv16, _alv16, ' ; '.join(_dl16[:8])))
+                                flush()
+                        _gw_seen['sc16prev'] = _sc16
+                        _gw_seen['alv16prev'] = _alv16
+                    except Exception:
+                        pass
+                    # 式神坐标探针：道具是 Node 挂的，式神如果也是 Node，
+                    # 下半屏这批节点的坐标就是真实位置，能替掉现在不准的 prog 推算。
+                    try:
+                        if (now - _gw_seen.get('gnt', 0.0)) > 3.0:
+                            _gw_seen['gnt'] = now
+                            _gns = []
+                            for _o16 in (_gw_seen.get('nodecache') or []):
+                                try:
+                                    _p16 = _gw_elem_pos(_o16)
+                                except Exception:
+                                    continue
+                                if _p16 is None:
+                                    continue
+                                try:
+                                    _x16 = float(_p16[0])
+                                    _y16 = float(_p16[1])
+                                except Exception:
+                                    continue
+                                if _y16 <= 520.0 or not (0.0 < _x16 < 4000.0):
+                                    continue
+                                _gns.append((_x16, _y16))
+                            if _gns:
+                                _gns.sort(key=lambda t: -t[0])
+                                lines.append('GND n=%d %s'
+                                             % (len(_gns),
+                                                ' '.join('%.0f,%.0f' % t for t in _gns[:10])))
+                                flush()
+                    except Exception:
+                        pass
+                    # 砸中定位探针：场上少一只时，把 36 只的状态逐项 diff，
+                    # 找出到底是哪一只的字段变了 —— 这是唯一能定位「砸的是谁」的线索。
+                    try:
+                        _alv15 = int(getattr(sc, 'AliveGhostNum', 0) or 0)
+                        _fgv15 = list(getattr(sc, 'FairGhostInfoList', []) or [])
+                        _pfg15 = _gw_seen.get('fgprev')
+                        _palv15 = _gw_seen.get('alvprev')
+                        if (_pfg15 is not None and _palv15 is not None
+                                and _alv15 < _palv15 and len(_fgv15) == len(_pfg15)):
+                            _chg15 = []
+                            for _i15 in range(len(_fgv15)):
+                                if _fgv15[_i15] != _pfg15[_i15]:
+                                    _chg15.append('%d: %s -> %s'
+                                                  % (_i15 + 1, _pfg15[_i15], _fgv15[_i15]))
+                            lines.append('GHOSTDIFF alive %d->%d changed=%d'
+                                         % (_palv15, _alv15, len(_chg15)))
+                            for _c15 in _chg15[:8]:
+                                lines.append('   G ' + _c15[:200])
+                            flush()
+                        _gw_seen['fgprev'] = _fgv15
+                        _gw_seen['alvprev'] = _alv15
+                        # RewardList 是否在行走中就实时增长？有的话它就是最准的
+                        # 「砸到了谁」的来源，不用等结算。
+                        _rl15 = list(getattr(sc, 'RewardList', []) or [])
+                        if len(_rl15) != _gw_seen.get('rlprev', -1):
+                            _gw_seen['rlprev'] = len(_rl15)
+                            lines.append('REWARDLIST n=%d %s'
+                                         % (len(_rl15), str(_rl15)[:180]))
+                            flush()
+                    except Exception:
+                        pass
                     # 结算探针：不限 IsWalkStart，结算界面也要能看到碎片挂在哪
                     try:
                         if (now - _gw_seen.get('stt', 0.0)) > 2.0:
@@ -2668,7 +2873,15 @@ def _gw_auto(out, state, seconds, stopflag):
             _ok14 = _gwLiveWrite(_gw_seen.get('lt') or [],
                                  _gw_seen.get('li') or [],
                                  _gw_seen.get('ls') or (0, 0, 0, 0, 0, 0, []))
-            if not _gw_seen.get('lwlog'):
+            # 道具首次非空单独记一条：确认 type 真的写进共享内存了
+            if _ok14 and _gw_seen.get('li') and not _gw_seen.get('liw1'):
+                _gw_seen['liw1'] = 1
+                lines.append('LIVEW items=%d types=%s'
+                             % (len(_gw_seen['li']),
+                                ','.join(str(x[2]) for x in _gw_seen['li'][:5])))
+                flush()
+            if not _gw_seen.get('lwlog') and (len(_gw_seen.get('lt') or [])
+                                              or len(_gw_seen.get('li') or [])):
                 _gw_seen['lwlog'] = 1
                 lines.append('LIVEW ok=%s tg=%d items=%d rw=%d bean=%s err=%s'
                              % (_ok14, len(_gw_seen.get('lt') or []),
