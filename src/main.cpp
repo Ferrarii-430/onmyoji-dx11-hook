@@ -253,6 +253,7 @@ struct GwLiveTarget {
     float    prog;
     float    age;
     float    mul;
+    float    rx;
 };
 struct GwLiveItem {
     float    x;
@@ -706,7 +707,7 @@ import mmap as _mmap
 import struct as _struct
 import os as _os
 
-_GWLIVE_BYTES = 52 + 64 * 16 + 16 * 24 + 32 * 4   # 1588
+_GWLIVE_BYTES = 52 + 64 * 20 + 16 * 24 + 32 * 4   # 1844
 _gw_live = None
 
 
@@ -739,10 +740,10 @@ def _gwLiveWrite(tg, items, st):
                              st[0], st[1], st[2], st[3], st[4], st[5],
                              len(rw), 0))
         for t in tg:
-            m.write(_struct.pack('<I3f', int(t[0]), float(t[1]), float(t[2]),
-                                 float(t[3])))
+            m.write(_struct.pack('<I4f', int(t[0]), float(t[1]), float(t[2]),
+                                 float(t[3]), float(t[4]) if len(t) > 4 else 0.0))
         for _ in range(64 - len(tg)):
-            m.write(_struct.pack('<16x'))
+            m.write(_struct.pack('<20x'))
         for it in items:
             m.write(_struct.pack('<2f16s', float(it[0]), float(it[1]),
                                  str(it[2])[:15].encode('ascii')))
@@ -1317,7 +1318,7 @@ def _gw_floaters(ytop=520, maxnodes=500, dump=False):
     first = None
     # 全堆遍历很贵（几百个 Node × 多个 getattr），限到 1 秒一次；
     # 其余调用只刷新下面已跟踪的那几只有坐标的对象，微秒级。
-    _needScan = (now - _gw_seen.get('fts', 0.0)) > 2.0
+    _needScan = (now - _gw_seen.get('fts', 0.0)) > 0.8
     if _needScan:
         _gw_seen['fts'] = now
     # Node 列表缓存 5 秒：gp.get_objects() 每次都要遍历整个堆（几万个对象），
@@ -1356,7 +1357,7 @@ def _gw_floaters(ytop=520, maxnodes=500, dump=False):
             gid = id(o) & 0xFFFFFF
         st = track.get(gid)
         if st is None:
-            track[gid] = [x, y, now, 0.0, o]
+            track[gid] = [x, y, now, 0.0, o, 0.0, 0.0]
         else:
             st[3] += abs(y - st[1])
             st[0] = x
@@ -1382,6 +1383,16 @@ def _gw_floaters(ytop=520, maxnodes=500, dump=False):
             continue
         if not (0.0 < _y13 < float(ytop) and 0.0 < _x13 < 4000.0):
             continue
+        # 先算速度再覆盖旧值：豆子有飞行时间，落点要按速度往前推
+        try:
+            while len(_v13) < 7:
+                _v13.append(0.0)
+            _dt13 = now - _v13[2]
+            if _dt13 > 0.03:
+                _v13[5] = (_x13 - _v13[0]) / _dt13
+                _v13[6] = (_y13 - _v13[1]) / _dt13
+        except Exception:
+            pass
         if abs(_y13 - _v13[1]) > 0.5:
             _v13[3] += abs(_y13 - _v13[1])
         _v13[0] = _x13
@@ -1392,7 +1403,7 @@ def _gw_floaters(ytop=520, maxnodes=500, dump=False):
         del track[g]
     res = []
     for g, v in track.items():
-        if v[3] >= 8.0 and (now - v[2]) < 1.2:
+        if v[3] >= 4.0 and (now - v[2]) < 1.2:
             res.append((v[0], v[1], g, v[3], v[4]))
     res.sort(key=lambda t: -t[0])
     # 对真正的飞行物做一次结构转储（比抓 Buff0Panel 那种 UI 有用得多）
@@ -2137,7 +2148,15 @@ def _gw_auto(out, state, seconds, stopflag):
                             _fi = open(_iq, 'w')
                             _li9 = []
                             for _x12, _y12, _g12, _a12, _o12 in _fl:
-                                _li9.append((_x12, _y12, _gm.get(_g12, '')))
+                                # 按速度预判：道具在往左飘、上下浮动，豆子还有飞行时间，
+                                # 直接点当前位置必然偏右偏下。0.30s 是实测比较合适的提前量。
+                                _pv13 = _gw_seen.get('ftrack') or {}
+                                _vt13 = _pv13.get(_g12) if type(_pv13) is dict else None
+                                _vx13 = _vt13[5] if _vt13 and len(_vt13) > 5 else 0.0
+                                _vy13 = _vt13[6] if _vt13 and len(_vt13) > 6 else 0.0
+                                _li9.append((_x12 + _vx13 * 0.30,
+                                             _y12 + _vy13 * 0.30,
+                                             _gm.get(_g12, '')))
                                 _fi.write('%.1f|%.1f|%s\n'
                                           % (_x12, _y12, _gm.get(_g12, '')))
                             _fi.close()
@@ -2343,6 +2362,10 @@ def _gw_auto(out, state, seconds, stopflag):
                                     _rwset = set()
                                 out2 = []
                                 _lts = []
+                                try:
+                                    _gw_seen['fmpcache'] = getattr(sc, 'FairModelPosDict', None)
+                                except Exception:
+                                    _gw_seen['fmpcache'] = None
                                 # 在场集合：EffectGhostInfoList 是「当前屏幕上真实存在的槽位」，
                                 # 在场集合仅用于日志核对：EffectGhostInfoList 实测只有 6 项，
                                 # 是「显示槽位」而不是全部在场者（BornGhostNum 可到 36），
@@ -2405,7 +2428,22 @@ def _gw_auto(out, state, seconds, stopflag):
                                         prog = 0.0
                                     wx = sv[0] + span * prog
                                     if hid > 0:
-                                        _lts.append((hid, prog, age, _mul_all))
+                                        _fmpx = 0.0
+                                        try:
+                                            _fmpa = _gw_seen.get('fmpcache')
+                                            _pp = _fmpa.get(k - 1) if type(_fmpa) is dict else None
+                                            if _pp is not None:
+                                                for _kk in ('x', 'getX', 'X'):
+                                                    _vv = getattr(_pp, _kk, None)
+                                                    if _vv is None:
+                                                        continue
+                                                    _fmpx = float(_vv() if callable(_vv) else _vv)
+                                                    break
+                                                if not _fmpx:
+                                                    _fmpx = float(_pp[0])
+                                        except Exception:
+                                            _fmpx = 0.0
+                                        _lts.append((hid, prog, age, _mul_all, _fmpx))
                                     out2.append('%d/%d/%.1f/%.1f/%.4f/%.3f'
                                                 % (k, hid, age, wx, spd, prog))
                                 _gw_seen['lt'] = _lts
@@ -2662,29 +2700,6 @@ def _gw_auto(out, state, seconds, stopflag):
                                 flush()
                     except Exception:
                         pass
-                    # 配对探针：FMI[heroId] = 槽位，FMP[槽位] = 3D 坐标，
-                    # 两者合起来就是每只式神的真实位置。同时打 prog 便于标定换算系数。
-                    try:
-                        if (now - _gw_seen.get('pairt', 0.0)) > 3.0:
-                            _gw_seen['pairt'] = now
-                            _fmi4 = getattr(sc, 'FairModelIndexDict', None)
-                            _fmp4 = getattr(sc, 'FairModelPosDict', None)
-                            if type(_fmi4) is dict and type(_fmp4) is dict and _fmi4:
-                                _pr4 = []
-                                for _h4, _s4 in list(_fmi4.items())[:8]:
-                                    _p4 = _fmp4.get(_s4)
-                                    if _p4 is None:
-                                        continue
-                                    try:
-                                        _pr4.append('%d:s%d x=%.0f'
-                                                    % (int(_h4), int(_s4), float(_p4[0])))
-                                    except Exception:
-                                        pass
-                                if _pr4:
-                                    lines.append('PAIR ' + ' | '.join(_pr4))
-                                    flush()
-                    except Exception:
-                        pass
                     # 持续采样模型位置与索引映射：FairModelPosDict 的 value 是 3D 坐标，
                     # FairModelIndexDict 大概率是「槽位 -> heroId」，两者合起来才能定位每只。
                     try:
@@ -2695,6 +2710,90 @@ def _gw_auto(out, state, seconds, stopflag):
                             if type(_fmp3) is dict and _fmp3:
                                 lines.append('FMP n=%d %s'
                                              % (len(_fmp3), str(list(_fmp3.items())[:4])[:320]))
+                                # 顺便配对：FMI[heroId] = 槽位 → FMP[槽位] = 3D 坐标
+                                if type(_fmi3) is dict and _fmi3:
+                                    _pr3 = []
+                                    for _h3, _s3 in list(_fmi3.items())[:8]:
+                                        _p3 = _fmp3.get(_s3)
+                                        if _p3 is None:
+                                            continue
+                                        _x3 = None
+                                        for _k3 in ('x', 'getX', 'X'):
+                                            try:
+                                                _v3 = getattr(_p3, _k3, None)
+                                                if _v3 is None:
+                                                    continue
+                                                _v3 = _v3() if callable(_v3) else _v3
+                                                _x3 = float(_v3)
+                                                break
+                                            except Exception:
+                                                _x3 = None
+                                        if _x3 is None:
+                                            try:
+                                                _x3 = float(_p3[0])
+                                            except Exception:
+                                                _x3 = None
+                                        if _x3 is None:
+                                            if not _gw_seen.get('v3log'):
+                                                _gw_seen['v3log'] = 1
+                                                lines.append('V3 cls=%s dir=%s'
+                                                             % (type(_p3).__name__,
+                                                                [n for n in dir(_p3)
+                                                                 if not n.startswith('_')][:24]))
+                                            continue
+                                        try:
+                                            _pr3.append('%d:s%d x=%.1f'
+                                                        % (int(_h3), int(_s3), _x3))
+                                        except Exception as _pe3:
+                                            if not _gw_seen.get('pe3'):
+                                                _gw_seen['pe3'] = 1
+                                                lines.append('PERR %s h=%r s=%r'
+                                                             % (str(_pe3)[:60], _h3, _s3))
+                                    if _pr3:
+                                        lines.append('PAIR ' + ' | '.join(_pr3))
+                            # 名单顺序配对：FairGhostInfoList 是有序名单，
+                            # 如果它的下标就是 FairModelPosDict 的 key，就不用再绕 FMI。
+                            try:
+                                _fgl3 = getattr(sc, 'FairGhostInfoList', None)
+                                if type(_fgl3) in (list, tuple) and _fgl3 \
+                                        and type(_fmp3) is dict and _fmp3:
+                                    _pr5 = []
+                                    for _i5 in range(min(36, len(_fgl3))):
+                                        _it5 = _fgl3[_i5]
+                                        _h5 = 0
+                                        try:
+                                            _h5 = int(_it5[0]) if _it5 else 0
+                                        except Exception:
+                                            _h5 = 0
+                                        _p5 = _fmp3.get(_i5)
+                                        if _p5 is None:
+                                            _pr5.append('%d:h%d:nil' % (_i5, _h5))
+                                            continue
+                                        _x5 = None
+                                        for _k5 in ('x', 'getX', 'X'):
+                                            try:
+                                                _v5 = getattr(_p5, _k5, None)
+                                                if _v5 is None:
+                                                    continue
+                                                _v5 = _v5() if callable(_v5) else _v5
+                                                _x5 = float(_v5)
+                                                break
+                                            except Exception:
+                                                _x5 = None
+                                        if _x5 is None:
+                                            try:
+                                                _x5 = float(_p5[0])
+                                            except Exception:
+                                                _x5 = None
+                                        if _x5 is None:
+                                            _pr5.append('%d:h%d:noX' % (_i5, _h5))
+                                        else:
+                                            _pr5.append('%d:h%d:%.0f' % (_i5, _h5, _x5))
+                                    lines.append('PAIR2 ' + ' '.join(_pr5[:12]))
+                            except Exception as _e5:
+                                if not _gw_seen.get('p2e'):
+                                    _gw_seen['p2e'] = 1
+                                    lines.append('PAIR2ERR %s' % str(_e5)[:100])
                             if type(_fmi3) is dict and _fmi3:
                                 lines.append('FMI n=%d %s'
                                              % (len(_fmi3), str(list(_fmi3.items())[:6])[:320]))
