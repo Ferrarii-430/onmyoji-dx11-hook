@@ -653,7 +653,9 @@ static DWORD WINAPI GwWatchWorker(LPVOID)
     const std::string stop = ModuleFilePath(g_hModule, "stop_watch.flag");
     DeleteFileA(stop.c_str());
 
-    for (int round = 0; round < 10; ++round) {
+    // 注入到真正开局可能隔几分钟，10 轮（300s）经常还没开走就跑完了。
+    // 按 200 轮给足 100 分钟，停止仍靠 stop_watch.flag / 钩子卸载。
+    for (int round = 0; round < 200; ++round) {
         if (g_entityThreadStop.load()) break;
         if (GetFileAttributesA(stop.c_str()) != INVALID_FILE_ATTRIBUTES) break;
         if (pyprobe::g_gwStatePath.empty()) break;
@@ -872,7 +874,30 @@ def _gw_elem_pos(e):
         try:
             r = _gw_vec3(fn())
             if r is not None:
-                return r
+                if 'World' in mn or 'world' in mn:
+                    return r            # 已经是屏幕坐标
+                # getPosition 返回的是相对父节点：逐层累加祖先偏移，
+                # 否则落点会整体偏左上（父容器有正偏移时）
+                px, py = r[0], r[1]
+                try:
+                    par = getattr(e, 'getParent', lambda: None)()
+                except Exception:
+                    par = None
+                depth = 0
+                while par is not None and depth < 10:
+                    try:
+                        pp = _gw_vec3(par.getPosition())
+                    except Exception:
+                        pp = None
+                    if pp is not None:
+                        px += pp[0]
+                        py += pp[1]
+                    try:
+                        par = getattr(par, 'getParent', lambda: None)()
+                    except Exception:
+                        par = None
+                    depth += 1
+                return (px, py, r[2] if len(r) > 2 else 0.0)
         except Exception:
             pass
     d = getattr(e, '__dict__', None)
@@ -1318,7 +1343,7 @@ def _gw_floaters(ytop=520, maxnodes=500, dump=False):
     first = None
     # 全堆遍历很贵（几百个 Node × 多个 getattr），限到 1 秒一次；
     # 其余调用只刷新下面已跟踪的那几只有坐标的对象，微秒级。
-    _needScan = (now - _gw_seen.get('fts', 0.0)) > 0.8
+    _needScan = (now - _gw_seen.get('fts', 0.0)) > 1.2
     if _needScan:
         _gw_seen['fts'] = now
     # Node 列表缓存 5 秒：gp.get_objects() 每次都要遍历整个堆（几万个对象），
@@ -1332,7 +1357,7 @@ def _gw_floaters(ytop=520, maxnodes=500, dump=False):
             _nc = []
         _gw_seen['nodecache'] = _nc
         _gw_seen['nodet'] = now
-    _tbudget = now + 0.12          # 时间预算：超了就先收，别把游戏拖卡
+    _tbudget = now + 0.07          # 时间预算：超了就先收，别把游戏拖卡
     for o in (_nc if (_needScan and _nc) else ()):
         if time.time() > _tbudget:
             break
@@ -1474,6 +1499,29 @@ def _gw_floaters(ytop=520, maxnodes=500, dump=False):
                 pass
         except Exception as _e14:
             _gw_seen['ndump'] = ['FLOATERERR %s' % str(_e14)[:180]]
+    # 坐标来源探针：getPosition 是父节点局部坐标，getWorldPosition 才是屏幕坐标。
+    # 如果只有前者，就缺了父层偏移 —— 落点会整体偏。
+    if dump and res and not _gw_seen.get('poschk'):
+        _gw_seen['poschk'] = 1
+        try:
+            _o = res[0][4]
+            _a = _gw_vec3(getattr(_o, 'getPosition')()) if getattr(_o, 'getPosition', None) else None
+            _b = _gw_vec3(getattr(_o, 'getWorldPosition')()) if getattr(_o, 'getWorldPosition', None) else None
+            _pp2 = None
+            try:
+                _par = getattr(_o, 'getParent', lambda: None)()
+                if _par is not None and getattr(_par, 'getPosition', None):
+                    _pp2 = _gw_vec3(_par.getPosition())
+            except Exception:
+                _pp2 = None
+            # 这里在 _gw_floaters 内部，拿不到 _gw_auto 的 lines/flush，
+            # 只能写回 ndump 由上层输出
+            _gw_seen.setdefault('ndump', []).append(
+                'POSCHK gp=%s gwp=%s parent=%s used=%s'
+                % (_a, _b, _pp2, str(res[0][:2])))
+        except Exception:
+            pass
+
     return res
 
 
@@ -2154,9 +2202,14 @@ def _gw_auto(out, state, seconds, stopflag):
                                 _vt13 = _pv13.get(_g12) if type(_pv13) is dict else None
                                 _vx13 = _vt13[5] if _vt13 and len(_vt13) > 5 else 0.0
                                 _vy13 = _vt13[6] if _vt13 and len(_vt13) > 6 else 0.0
-                                _li9.append((_x12 + _vx13 * 0.30,
-                                             _y12 + _vy13 * 0.30,
-                                             _gm.get(_g12, '')))
+                                # 攻速 0.7s 一次 + 数据 0.1s + 偶发全堆扫描，落点会明显落后。
+                                # x 按 0.65s 预判（道具稳定左移），y 只给 0.25s —— 浮动方向会翻转。
+                                try:
+                                    _qx12 = _x12 + _vx13 * 0.65
+                                    _qy12 = _y12 + _vy13 * 0.25
+                                except Exception:
+                                    _qx12, _qy12 = _x12, _y12
+                                _li9.append((_qx12, _qy12, _gm.get(_g12, '')))
                                 _fi.write('%.1f|%.1f|%s\n'
                                           % (_x12, _y12, _gm.get(_g12, '')))
                             _fi.close()
