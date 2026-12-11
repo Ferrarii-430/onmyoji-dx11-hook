@@ -1343,13 +1343,14 @@ def _gw_floaters(ytop=520, maxnodes=500, dump=False):
     first = None
     # 全堆遍历很贵（几百个 Node × 多个 getattr），限到 1 秒一次；
     # 其余调用只刷新下面已跟踪的那几只有坐标的对象，微秒级。
-    _needScan = (now - _gw_seen.get('fts', 0.0)) > 1.2
+    _needScan = (now - _gw_seen.get('fts', 0.0)) > 1.0
     if _needScan:
         _gw_seen['fts'] = now
     # Node 列表缓存 5 秒：gp.get_objects() 每次都要遍历整个堆（几万个对象），
     # 是这块最贵的操作。缓存后只做「读坐标」，成本降到原来的几分之一。
     _nc = _gw_seen.get('nodecache')
-    if _needScan and (not _nc or (now - _gw_seen.get('nodet', 0.0)) > 5.0):
+    if _needScan:
+        # 每次扫描都重建：道具是动态生成的，缓存 5 秒等于让新道具等 5 秒才可见
         try:
             _nc = [o for o in gc.get_objects()
                    if type(o).__name__ in ('Node', 'Sprite', 'Widget', 'Layer')]
@@ -1357,7 +1358,7 @@ def _gw_floaters(ytop=520, maxnodes=500, dump=False):
             _nc = []
         _gw_seen['nodecache'] = _nc
         _gw_seen['nodet'] = now
-    _tbudget = now + 0.07          # 时间预算：超了就先收，别把游戏拖卡
+    _tbudget = now + 0.09          # 时间预算：超了就先收，别把游戏拖卡
     for o in (_nc if (_needScan and _nc) else ()):
         if time.time() > _tbudget:
             break
@@ -1428,7 +1429,7 @@ def _gw_floaters(ytop=520, maxnodes=500, dump=False):
         del track[g]
     res = []
     for g, v in track.items():
-        if v[3] >= 4.0 and (now - v[2]) < 1.2:
+        if v[3] >= 3.0 and (now - v[2]) < 1.2:
             res.append((v[0], v[1], g, v[3], v[4]))
     res.sort(key=lambda t: -t[0])
     # 对真正的飞行物做一次结构转储（比抓 Buff0Panel 那种 UI 有用得多）
