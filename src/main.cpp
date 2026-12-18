@@ -316,6 +316,127 @@ static bool EnsureGwLiveShared() {
     return true;
 }
 
+// ============================================================================
+// 六道之门浮岛（按需扫描，非实时）：qtTest 写 requestId 请求一次扫描，
+// DLL 侧 Python 脚本扫完后把结果写回共享内存（x/y/图片名），并抬 servedId。
+// 与主项目 src/game/capture/Dx11CaptureShared.h 里的 LiudaoShared 必须逐字节一致。
+// ============================================================================
+#define LD_SHARED_MAGIC    0x4C444953u   // 'LDIS'
+#define LD_SHARED_VERSION  1u
+#define LD_MAX_ISLANDS     8
+
+#pragma pack(push, 4)
+struct LiudaoIsland {
+    float    x;
+    float    y;
+    float    z;         // 预留（3D 坐标 z，当前 0）
+    uint32_t gid;       // 节点 gid（调试用）
+    char     type[64];  // 图片名（UTF-8，如 ui_new/.../pic_liudao_yuedu_zhandou.png）
+};
+struct LiudaoShared {
+    uint32_t magic;      // LD_SHARED_MAGIC
+    uint32_t version;
+    uint32_t requestId;  // qtTest 写：请求序号（每次读取 +1）
+    uint32_t servedId;   // DLL 写：已完成的请求序号
+    uint32_t sequence;   // 每次结果自增（seqlock 用）
+    uint32_t count;      // 浮岛数量
+    uint32_t status;     // 0=ok
+    uint32_t reserved;
+    LiudaoIsland islands[LD_MAX_ISLANDS];
+};
+#pragma pack(pop)
+
+static const std::wstring& LiudaoSharedName() {
+    static const std::wstring name = MakePidScopedName(L"OnmyojiLiudaoShared");
+    return name;
+}
+static HANDLE g_liudaoMapping = nullptr;
+static LiudaoShared* g_liudaoView = nullptr;
+
+static bool EnsureLiudaoShared() {
+    if (g_liudaoView) return true;
+    const size_t total = sizeof(LiudaoShared);
+    g_liudaoMapping = CreateFileMappingW(
+        INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+        0, (DWORD)total, LiudaoSharedName().c_str());
+    if (!g_liudaoMapping) {
+        Log(L"六道共享内存 CreateFileMapping 失败: %lu", GetLastError());
+        return false;
+    }
+    g_liudaoView = (LiudaoShared*)MapViewOfFile(g_liudaoMapping,
+        FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, total);
+    if (!g_liudaoView) {
+        Log(L"六道共享内存 MapViewOfFile 失败: %lu", GetLastError());
+        CloseHandle(g_liudaoMapping);
+        g_liudaoMapping = nullptr;
+        return false;
+    }
+    memset(g_liudaoView, 0, total);
+    g_liudaoView->magic = LD_SHARED_MAGIC;
+    g_liudaoView->version = LD_SHARED_VERSION;
+    Log(L"六道共享内存已创建: %s (%u 字节)", LiudaoSharedName().c_str(), (unsigned)total);
+    return true;
+}
+
+// ============================================================================
+// 六道之门技能等级（按需扫描，非实时）：qtTest 写 requestId 请求一次扫描，
+// DLL 侧 Python 扫当前可见技能面板（img_icon + img_level/txt_des）写回 skillId/level。
+// 与主项目 src/game/capture/Dx11CaptureShared.h 里的 LiudaoSkillShared 必须逐字节一致。
+// ============================================================================
+#define LS_SHARED_MAGIC    0x4C44534Bu   // 'LDSK'
+#define LS_SHARED_VERSION  1u
+#define LS_MAX_SKILLS      16
+
+#pragma pack(push, 4)
+struct LiudaoSkillEntry {
+    uint32_t skillId;
+    uint32_t level;
+};
+struct LiudaoSkillShared {
+    uint32_t magic;      // LS_SHARED_MAGIC
+    uint32_t version;
+    uint32_t requestId;  // qtTest 写：请求序号（每次读取 +1）
+    uint32_t servedId;   // DLL 写：已完成的请求序号
+    uint32_t sequence;   // 每次结果自增（seqlock 用）
+    uint32_t count;      // 技能数量
+    uint32_t status;     // 0=ok
+    uint32_t reserved;
+    LiudaoSkillEntry skills[LS_MAX_SKILLS];
+};
+#pragma pack(pop)
+
+static const std::wstring& LiudaoSkillSharedName() {
+    static const std::wstring name = MakePidScopedName(L"OnmyojiLiudaoSkillShared");
+    return name;
+}
+static HANDLE g_liudaoSkillMapping = nullptr;
+static LiudaoSkillShared* g_liudaoSkillView = nullptr;
+
+static bool EnsureLiudaoSkillShared() {
+    if (g_liudaoSkillView) return true;
+    const size_t total = sizeof(LiudaoSkillShared);
+    g_liudaoSkillMapping = CreateFileMappingW(
+        INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+        0, (DWORD)total, LiudaoSkillSharedName().c_str());
+    if (!g_liudaoSkillMapping) {
+        Log(L"六道技能共享内存 CreateFileMapping 失败: %lu", GetLastError());
+        return false;
+    }
+    g_liudaoSkillView = (LiudaoSkillShared*)MapViewOfFile(g_liudaoSkillMapping,
+        FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, total);
+    if (!g_liudaoSkillView) {
+        Log(L"六道技能共享内存 MapViewOfFile 失败: %lu", GetLastError());
+        CloseHandle(g_liudaoSkillMapping);
+        g_liudaoSkillMapping = nullptr;
+        return false;
+    }
+    memset(g_liudaoSkillView, 0, total);
+    g_liudaoSkillView->magic = LS_SHARED_MAGIC;
+    g_liudaoSkillView->version = LS_SHARED_VERSION;
+    Log(L"六道技能共享内存已创建: %s (%u 字节)", LiudaoSkillSharedName().c_str(), (unsigned)total);
+    return true;
+}
+
 static bool EnsureEntityShared() {
     if (g_entitySharedView) return true;
 
@@ -3114,9 +3235,289 @@ def _gw_probe(path):
 
 )PY";
 
+    // ---- 六道之门浮岛扫描（按需，由 _ld_tick 触发）----
+    // 与 qtTest 的 LiudaoShared 结构对齐：头 8×u32 + 8 岛 × 48 字节。
+    static const char* kLiudaoBridge = R"PY(
+import gc as _ldgc
+import mmap as _ldmmap
+import struct as _ldstruct
+import os as _ldos
+
+_LD_ISLANDS = 8
+_LD_BYTES = 32 + _LD_ISLANDS * 80
+_ld_live = None
+
+def _ldOpen():
+    global _ld_live
+    if _ld_live is not None:
+        return _ld_live
+    try:
+        _ld_live = _ldmmap.mmap(-1, _LD_BYTES,
+                                tagname='OnmyojiLiudaoShared_%d' % _ldos.getpid())
+    except Exception:
+        _ld_live = False
+    return _ld_live
+
+def _ld_scan():
+    """扫当前可见的浮动岛（ImageView，nodeLevel==6）→ 写共享内存。"""
+    m = _ldOpen()
+    if not m:
+        return False
+    req = 0
+    seq = 0
+    try:
+        m.seek(0)
+        magic, ver, req, served, seq, cnt, status, rsv = _ldstruct.unpack('<8I', m.read(32))
+        if magic != 0x4C444953:
+            return False
+        islands = []
+        for o in _ldgc.get_objects():
+            try:
+                if type(o).__name__ != 'ImageView':
+                    continue
+                nm = ''
+                try:
+                    nm = o.getName() or ''
+                except Exception:
+                    pass
+                if nm not in ('area_title', 'island_title'):
+                    continue
+                gid = o.getNodeGID()
+                if not isinstance(gid, int):
+                    continue
+                if o.getNodeLevel() != 6:
+                    continue
+                if not o.isVisible():
+                    continue
+                p = o.getPosition()
+                x = float(p.x)
+                y = float(p.y)
+                path = ''
+                try:
+                    vr = o.getVirtualRenderer()
+                    sp = vr.getSprite()
+                    tex = sp.getTexture()
+                    path = tex.getFullPath() or tex.getTextureFileName() or ''
+                except Exception:
+                    pass
+                islands.append((x, y, gid, path))
+            except Exception:
+                continue
+        seq += 1
+        n = len(islands)
+        if n > _LD_ISLANDS:
+            n = _LD_ISLANDS
+        m.seek(0)
+        m.write(_ldstruct.pack('<8I', 0x4C444953, 1, req, req, seq, n, 0, 0))
+        for i in range(_LD_ISLANDS):
+            if i < n:
+                x, y, gid, path = islands[i]
+                tb = str(path)[:63].encode('utf-8', 'ignore')
+                m.write(_ldstruct.pack('<3fI64s', x, y, 0.0, gid & 0xFFFFFFFF, tb))
+            else:
+                m.write(_ldstruct.pack('<3fI64s', 0.0, 0.0, 0.0, 0, b''))
+        return True
+    except Exception:
+        try:
+            m.seek(0)
+            m.write(_ldstruct.pack('<8I', 0x4C444953, 1, req, req, seq, 0, 1, 0))
+        except Exception:
+            pass
+        return False
+
+def _ld_tick():
+    """DLL 轮询线程调用：requestId != servedId 时扫一次。"""
+    m = _ldOpen()
+    if not m:
+        return
+    try:
+        m.seek(0)
+        magic, ver, req, served, seq, cnt, status, rsv = _ldstruct.unpack('<8I', m.read(32))
+    except Exception:
+        return
+    if magic != 0x4C444953 or req == served:
+        return
+    _ld_scan()
+)PY";
+
+    // ---- 六道之门技能等级扫描（按需，由 _ls_tick 触发）----
+    // 与 qtTest 的 LiudaoSkillShared 结构对齐：头 8×u32 + 16 技能 × 8 字节。
+    // 扫当前可见技能面板：ImageView name=img_icon，纹理 icon/skill/<id>.png，
+    // 同一 pnl_item 下 img_level 的子 Text(txt_des) 文本即等级。
+    static const char* kLiudaoSkillBridge = R"PY(
+import gc as _lsgc
+import mmap as _lsmmap
+import struct as _lsstruct
+import os as _lsos
+import re as _lsre
+
+_LS_SKILLS = 16
+_LS_BYTES = 32 + _LS_SKILLS * 8
+_ls_live = None
+_ls_icon_re = _lsre.compile(r'icon/skill/(\d+)\.png')
+
+def _lsOpen():
+    global _ls_live
+    if _ls_live is not None:
+        return _ls_live
+    try:
+        _ls_live = _lsmmap.mmap(-1, _LS_BYTES,
+                                tagname='OnmyojiLiudaoSkillShared_%d' % _lsos.getpid())
+    except Exception:
+        _ls_live = False
+    return _ls_live
+
+def _ls_eff_visible(o):
+    cur = o
+    for _ in range(24):
+        if cur is None:
+            return True
+        try:
+            if not cur.isVisible():
+                return False
+        except Exception:
+            pass
+        try:
+            cur = cur.getParent()
+        except Exception:
+            break
+    return True
+
+def _ls_text(o):
+    for k in ('getString', 'getText', 'getTitleText'):
+        m = getattr(o, k, None)
+        if m is None:
+            continue
+        try:
+            v = m()
+            if v is not None:
+                return str(v)
+        except Exception:
+            pass
+    return ''
+
+def _ls_scan():
+    """扫当前可见技能面板（img_icon + img_level 下的 Text）→ 写共享内存。"""
+    m = _lsOpen()
+    if not m:
+        return False
+    req = 0
+    seq = 0
+    try:
+        m.seek(0)
+        magic, ver, req, served, seq, cnt, status, rsv = _lsstruct.unpack('<8I', m.read(32))
+        if magic != 0x4C44534B:
+            return False
+        found = {}
+        for o in _lsgc.get_objects():
+            try:
+                if type(o).__name__ != 'ImageView':
+                    continue
+                if o.getName() != 'img_icon':
+                    continue
+                gid = o.getNodeGID()
+                if not isinstance(gid, int):
+                    continue
+                if not _ls_eff_visible(o):
+                    continue
+                path = ''
+                try:
+                    vr = o.getVirtualRenderer()
+                    sp = vr.getSprite()
+                    tex = sp.getTexture()
+                    path = tex.getFullPath() or tex.getTextureFileName() or ''
+                except Exception:
+                    pass
+                mm = _ls_icon_re.search(path or '')
+                if not mm:
+                    continue
+                sid = int(mm.group(1))
+                level = -1
+                cur = o
+                for _ in range(5):
+                    try:
+                        cur = cur.getParent()
+                    except Exception:
+                        cur = None
+                    if cur is None:
+                        break
+                    try:
+                        if cur.getName() != 'pnl_item':
+                            continue
+                    except Exception:
+                        continue
+                    try:
+                        ch = cur.getChildren()
+                    except Exception:
+                        ch = None
+                    if ch is None:
+                        break
+                    for c in list(ch):
+                        try:
+                            if c.getName() != 'img_level':
+                                continue
+                        except Exception:
+                            continue
+                        try:
+                            grand = c.getChildren()
+                        except Exception:
+                            grand = None
+                        if grand is None:
+                            continue
+                        for g in list(grand):
+                            t = _ls_text(g).strip()
+                            if t.isdigit():
+                                level = int(t)
+                                break
+                        if level >= 0:
+                            break
+                    break
+                if level >= 0:
+                    if sid not in found or level > found[sid]:
+                        found[sid] = level
+            except Exception:
+                continue
+        items = sorted(found.items())[:_LS_SKILLS]
+        seq += 1
+        m.seek(0)
+        m.write(_lsstruct.pack('<8I', 0x4C44534B, 1, req, req, seq, len(items), 0, 0))
+        for i in range(_LS_SKILLS):
+            if i < len(items):
+                sid, lv = items[i]
+                m.write(_lsstruct.pack('<2I', sid & 0xFFFFFFFF, lv & 0xFFFFFFFF))
+            else:
+                m.write(_lsstruct.pack('<2I', 0, 0))
+        return True
+    except Exception:
+        try:
+            m.seek(0)
+            m.write(_lsstruct.pack('<8I', 0x4C44534B, 1, req, req, seq, 0, 1, 0))
+        except Exception:
+            pass
+        return False
+
+def _ls_tick():
+    """DLL 轮询线程调用：requestId != servedId 时扫一次。"""
+    m = _lsOpen()
+    if not m:
+        return
+    try:
+        m.seek(0)
+        magic, ver, req, served, seq, cnt, status, rsv = _lsstruct.unpack('<8I', m.read(32))
+    except Exception:
+        return
+    if magic != 0x4C44534B or req == served:
+        return
+    _ls_scan()
+)PY";
+
     const int st = gilEnsure ? gilEnsure() : 0;
     const int rc = run(kBridge);
     if (rc != 0 && errClear) errClear();
+    const int rcLd = run(kLiudaoBridge);
+    if (rcLd != 0 && errClear) errClear();
+    const int rcLs = run(kLiudaoSkillBridge);
+    if (rcLs != 0 && errClear) errClear();
     if (gilRelease && st) gilRelease(st);
     Log(L"Python: 名单桥装载 rc=%d，状态文件 %hs", rc, g_gwStatePath.c_str());
 }
@@ -3286,6 +3687,8 @@ static void RunDictProbe() {
 static DWORD WINAPI EntityScanWorkerThread(LPVOID) {
     if (!EnsureEntityShared()) return 1;
     EnsureGwLiveShared();
+    EnsureLiudaoShared();
+    EnsureLiudaoSkillShared();
     pyprobe::EnsureGwBridge(g_hModule);
 
     // 只跑 Python dict 探针，不再做整地址空间差分。
@@ -3299,6 +3702,44 @@ static DWORD WINAPI EntityScanWorkerThread(LPVOID) {
         if (g_entityThreadStop.load()) break;
 
         ++passCount;
+
+        // 六道之门浮岛：按需扫描（qtTest 写了 requestId 才跑一次 Python 扫描）
+        if (g_liudaoView && g_liudaoView->requestId != g_liudaoView->servedId) {
+            HMODULE exeLd = GetModuleHandleW(nullptr);
+            auto runLd = reinterpret_cast<int (*)(const char*)>(
+                GetProcAddress(exeLd, "PyRun_SimpleString"));
+            auto gilLd = reinterpret_cast<int (*)(void)>(
+                GetProcAddress(exeLd, "PyGILState_Ensure"));
+            auto relLd = reinterpret_cast<void (*)(int)>(
+                GetProcAddress(exeLd, "PyGILState_Release"));
+            auto errLd = reinterpret_cast<void (*)(void)>(
+                GetProcAddress(exeLd, "PyErr_Clear"));
+            if (runLd) {
+                const int stLd = gilLd ? gilLd() : 0;
+                const int rcLd = runLd("_ld_tick()");
+                if (rcLd != 0 && errLd) errLd();
+                if (relLd && stLd) relLd(stLd);
+            }
+        }
+
+        // 六道之门技能等级：按需扫描（qtTest 写了 requestId 才跑一次 Python 扫描）
+        if (g_liudaoSkillView && g_liudaoSkillView->requestId != g_liudaoSkillView->servedId) {
+            HMODULE exeLs = GetModuleHandleW(nullptr);
+            auto runLs = reinterpret_cast<int (*)(const char*)>(
+                GetProcAddress(exeLs, "PyRun_SimpleString"));
+            auto gilLs = reinterpret_cast<int (*)(void)>(
+                GetProcAddress(exeLs, "PyGILState_Ensure"));
+            auto relLs = reinterpret_cast<void (*)(int)>(
+                GetProcAddress(exeLs, "PyGILState_Release"));
+            auto errLs = reinterpret_cast<void (*)(void)>(
+                GetProcAddress(exeLs, "PyErr_Clear"));
+            if (runLs) {
+                const int stLs = gilLs ? gilLs() : 0;
+                const int rcLs = runLs("_ls_tick()");
+                if (rcLs != 0 && errLs) errLs();
+                if (relLs && stLs) relLs(stLs);
+            }
+        }
 
         Dx11EntityShared frame { };
         frame.magic = kEntityMagic;
